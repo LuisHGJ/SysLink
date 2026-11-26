@@ -26,6 +26,19 @@ router = APIRouter(
     dependencies=[Depends(rate_limit_user)],
 )
 
+# Células que começam com estes caracteres são interpretadas como FÓRMULA
+# pelo Excel/LibreOffice (CSV injection): abrir o arquivo executaria
+# `=HYPERLINK(...)`/`=cmd|...`. Prefixar com apóstrofo força texto.
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value) -> str:
+    text = "" if value is None else str(value)
+    if text and text.lstrip().startswith(_CSV_FORMULA_CHARS):
+        return "'" + text
+    return text
+
+
 CSV_HEADERS = [
     "Nome",
     "Empresa",
@@ -78,16 +91,16 @@ def export_csv(service: LeadService = Depends(_get_service)):
         arquivos = ", ".join(lead.arquivos) if lead.arquivos else ""
         writer.writerow(
             [
-                lead.nome,
-                lead.empresa or "",
-                lead.contato or "",
-                lead.instagram or "",
-                lead.produto,
-                lead.dificuldade,
-                lead.status,
-                lead.motivo_perda or "",
-                lead.ultimo_contato or "",
-                arquivos,
+                _csv_safe(lead.nome),
+                _csv_safe(lead.empresa),
+                _csv_safe(lead.contato),
+                _csv_safe(lead.instagram),
+                _csv_safe(lead.produto),
+                _csv_safe(lead.dificuldade),
+                _csv_safe(lead.status),
+                _csv_safe(lead.motivo_perda),
+                _csv_safe(lead.ultimo_contato),
+                _csv_safe(arquivos),
             ]
         )
 

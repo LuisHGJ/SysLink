@@ -1,7 +1,11 @@
 """Schemas Pydantic para leads — validação de entrada/saída."""
 from enum import Enum
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
+
+# Teto por item e por lista: sem ele, `arquivos` aceita payloads gigantes
+# (DoS de memória/banco) e strings sem limite.
 
 
 class StatusEnum(str, Enum):
@@ -37,7 +41,9 @@ class LeadBase(BaseModel):
     status: StatusEnum = StatusEnum.nao_contatado
     motivo_perda: str | None = Field(None, max_length=2000)
     ultimo_contato: str | None = Field(None, max_length=30)
-    arquivos: list[str] = Field(default_factory=list)
+    arquivos: list[Annotated[str, Field(max_length=500)]] = Field(
+        default_factory=list, max_length=50
+    )
 
 
 class LeadCreate(LeadBase):
@@ -61,7 +67,9 @@ class LeadPatch(BaseModel):
     status: StatusEnum | None = None
     motivo_perda: str | None = Field(None, max_length=2000)
     ultimo_contato: str | None = Field(None, max_length=30)
-    arquivos: list[str] | None = None
+    arquivos: list[Annotated[str, Field(max_length=500)]] | None = Field(
+        None, max_length=50
+    )
 
 
 class LeadResponse(LeadBase):

@@ -1,5 +1,18 @@
 """Configurações centralizadas via variáveis de ambiente."""
+from pydantic import model_validator
 from pydantic_settings import BaseSettings
+
+# Segredos conhecidos de exemplo — nunca podem valer em produção.
+_WEAK_SECRET_KEYS = {
+    "",
+    "dev-secret-key-change-me",
+    "your-256-bit-secret-key-change-in-production",
+    "changeme",
+    "secret",
+    "secret-key",
+}
+
+_NON_PRODUCTION_ENVIRONMENTS = {"development", "dev", "local", "test", "testing"}
 
 
 class Settings(BaseSettings):
@@ -17,6 +30,17 @@ class Settings(BaseSettings):
     environment: str = "development"
     log_level: str = "INFO"
     sentry_dsn: str = ""
+
+    # ── Segurança HTTP ──────────────────────────────────────────
+    # Origens liberadas no CORS (vírgula). Em produção, aponte só para o
+    # domínio real do frontend — nunca para localhost.
+    cors_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3001,http://127.0.0.1:3001"
+    )
+    # Swagger/OpenAPI expõem o contrato inteiro da API. None = automático
+    # (ligado em dev, desligado em produção); defina explicitamente se quiser.
+    enable_docs: bool | None = None
 
     # ── IA / OpenRouter ──────────────────────────────────────────
     openrouter_api_key: str = ""
@@ -58,6 +82,38 @@ class Settings(BaseSettings):
             f"postgresql+psycopg2://{self.db_user}:{self.db_password}"
             f"@{self.db_host}:{self.db_port}/{self.db_name}"
         )
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def is_production(self) -> bool:
+        return self.environment.strip().lower() not in _NON_PRODUCTION_ENVIRONMENTS
+
+    @property
+    def docs_enabled(self) -> bool:
+        """Docs ligadas em dev, desligadas em produção (a menos que explícito)."""
+        return (not self.is_production) if self.enable_docs is None else self.enable_docs
+
+    @model_validator(mode="after")
+    def _reject_weak_secret_in_production(self) -> "Settings":
+        """Falha rápido: subir produção com SECRET_KEY de exemplo forjaria JWT.
+
+        Sem isto, o default do repositório assinaria todas as sessões em
+        produção e qualquer pessoa que leu o código poderia gerar um token.
+        """
+        if self.is_production:
+            weak = (
+                self.secret_key.strip().lower() in _WEAK_SECRET_KEYS
+                or len(self.secret_key.strip()) < 32
+            )
+            if weak:
+                raise ValueError(
+                    "SECRET_KEY insegura: defina um segredo aleatório com pelo "
+                    "menos 32 caracteres antes de rodar com ENVIRONMENT de produção."
+                )
+        return self
 
     model_config = {
         "env_file": ".env",

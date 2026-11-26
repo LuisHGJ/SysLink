@@ -18,12 +18,25 @@ class LeadRepository:
         return self.db.query(Lead).filter(Lead.user_id == self.user_id)
 
     def find_by_instagram(self, instagram: str) -> Lead | None:
-        """Busca lead do usuário atual pelo Instagram (case-insensitive)."""
+        """Busca lead do usuário atual pelo Instagram (case-insensitive).
+
+        String vazia devolve None: `ILIKE ''` casa com QUALQUER valor — sem
+        essa guarda, criar um lead sem Instagram "encontrava" um lead
+        aleatório e a criação virava no-op. `%`/`_` são escapados para o
+        termo ser literal (não curinga).
+        """
         instagram_normalized = instagram.strip().lower() if instagram else ""
+        if not instagram_normalized:
+            return None
+        escaped = (
+            instagram_normalized.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
         return (
             self._scoped()
-            .filter(Lead.instagram != None)
-            .filter(Lead.instagram.ilike(instagram_normalized))
+            .filter(Lead.instagram.isnot(None))
+            .filter(Lead.instagram.ilike(escaped, escape="\\"))
             .first()
         )
 

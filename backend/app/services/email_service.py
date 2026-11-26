@@ -69,9 +69,10 @@ async def send_verification_email(to: str, token: str) -> None:
 <p>Se você não criou esta conta, ignore este e-mail.</p>
 </body></html>""",
     )
-    if not emails_configured():
+    if not emails_configured() and not settings.is_production:
         # Modo dev: sem Resend o envio é ignorado — logar o link permite
-        # concluir a confirmação sem servidor de e-mail real.
+        # concluir a confirmação sem servidor de e-mail real. Em produção
+        # NUNCA logar: o token é credencial de uso único.
         logger.warning("verification_link_dev_only", link=link)
 
 
@@ -95,5 +96,5 @@ async def send_password_reset_email(to: str, token: str) -> None:
 <p>Este link expira em 1 hora. Se você não pediu isso, ignore este e-mail.</p>
 </body></html>""",
     )
-    if not emails_configured():
+    if not emails_configured() and not settings.is_production:
         logger.warning("reset_link_dev_only", link=link)

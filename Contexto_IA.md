@@ -541,3 +541,48 @@ Um único `docker-compose.yml` na raiz com três serviços:
 ---
 
 *Atualizar este arquivo sempre que houver mudança de stack, convenção ou arquitetura.*
+
+---
+
+## 12. Segurança (revisão ponta a ponta — v0.4.1)
+
+### 12.1 Configuração e segredo
+
+- `SECRET_KEY` fraca (default de exemplo ou < 32 chars) **derruba o boot** quando `ENVIRONMENT` não é dev/test (`model_validator` em `config.py`). Antes, o default do repositório assinava os JWT em produção.
+- `CORS_ORIGINS` (env, vírgula) define as origens; `allow_headers` é lista explícita (`Authorization`, `Content-Type`, `X-Request-Id`) — sem `*` junto de `allow_credentials`.
+- `ENABLE_DOCS` é `auto` por padrão: Swagger/OpenAPI (`/docs`, `/openapi.json`) ficam **desligados em produção**, a menos que `ENABLE_DOCS=true` seja explícito.
+
+### 12.2 Headers e limite de corpo (`middleware.py`)
+
+- `SecurityHeadersMiddleware` aplica em toda resposta (o `RequestIDMiddleware` roda por fora, para que até o 413 tenha `x-request-id`): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy` (câmera/mic/geolocalização negadas), `Cross-Origin-Opener-Policy: same-origin`, `Cache-Control: no-store` em `/api/*` e HSTS quando HTTPS ou produção.
+- Corpo acima de **1 MiB** → **413 problem+json** (antes não havia teto: um POST gigante consumia memória).
+- `x-request-id` do cliente só é aceito se casar `[A-Za-z0-9._-]{1,128}`; caso contrário vira UUID (evita injeção de log/header).
+- Next.js: `next.config.js` envia CSP (`default-src 'self'`, sem `object-src`, `frame-ancestors 'none'`, `connect-src` só self + API), `X-Frame-Options`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, HSTS em produção e `poweredByHeader: false`.
+
+### 12.3 Autenticação
+
+- JWT: `sub` + `iat` + `exp`; decode com `algorithms=["HS256"]` e checagem **explícita** de `exp`/`sub` (o python-jose **ignora** `options={"require": [...]}` — verificado em teste de regressão) e `sub > 0`.
+- Login: hash bcrypt "dummy" é verificado quando o e-mail não existe — tempo de resposta igual nos dois casos (anti-enumeração por timing).
+- Tokens de e-mail continuam `secrets.token_urlsafe(32)`, uso único, com expiração; os links só aparecem no log em **dev** (em produção o token nunca é logado).
+- Redação de PII agora vale para o structlog: `redact_pii` é processor antes do `JSONRenderer`, então mensagem, campos e `stack_trace` são redigidos (o `RedactionFilter` só cobria a stdlib e os logs da app escapavam).
+
+### 12.4 Dados e entrada
+
+- **CSV injection**: toda célula exportada que começa com `= + - @ tab CR` recebe apóstrofo (`_csv_safe` em `routes/leads.py`).
+- **Dedupe de lead corrigido**: `find_by_instagram` devolve `None` para string vazia e escapa `%`/`_` no `ILIKE`. Antes, criar lead **sem** Instagram casava com qualquer lead do usuário (criação virava no-op).
+- `arquivos`: máximo 50 itens de 500 chars (antes era lista/strings sem teto).
+- `delete` de lead remove `messages`/`lead_chunks` filtrando também por `user_id` (defesa em profundidade).
+- Gerador de bio: URLs de link/foto/favicon/vídeo passam por `safeUrl` (só `http(s)`), impedindo `javascript:` no HTML exportado; a prévia continua em iframe `sandbox="allow-scripts"` (sem `allow-same-origin`).
+
+### 12.5 Infra de dev
+
+- `docker-compose.yml` publica os serviços em **127.0.0.1** (`db`, `backend` e `frontend`; os demais seguem o mesmo padrão) — antes ficavam expostos na rede local.
+- `.env` continua gitignored (só `.env.example` é versionado).
+
+### 12.6 Limitações conhecidas (não resolvidas nesta revisão)
+
+- JWT fica no `localStorage` → um XSS conseguiria ler o token. Mitigado por CSP e por React escapar texto; migrar para cookie `httpOnly` + CSRF token é refatoração separada.
+- JWT é stateless (7 dias): não há revogação imediata ao trocar senha; exigiria `token_version` no usuário.
+- Rate limit em memória (por processo) e cota diária por usuário — sem Redis, não vale entre réplicas.
+- CSP usa `'unsafe-inline'` em script por causa do script inline de tema do Next. `frame-src` não governa o iframe `srcdoc` do gerador, mas o conteúdo herda a CSP do pai — por isso `style-src` libera `fonts.googleapis.com`.
+- O limite de 413 usa o `Content-Length` **declarado**; requisição em chunked sem esse header não é medida (num deploy real, o proxy deve impor o limite de corpo).

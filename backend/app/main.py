@@ -9,7 +9,7 @@ from app.config import settings
 from app.database import Base, engine
 from app.error_handlers import register_error_handlers
 from app.logging_config import get_logger, setup_logging
-from app.middleware import RequestIDMiddleware
+from app.middleware import RequestIDMiddleware, SecurityHeadersMiddleware
 from app.services.excavator_service import close_http_client
 
 logger = get_logger(__name__)
@@ -54,23 +54,26 @@ app = FastAPI(
     version="0.1.0",
     description="API do SysLink — gestão de leads e funil de vendas.",
     lifespan=lifespan,
+    # Swagger/OpenAPI publicam o contrato inteiro da API: só em dev.
+    docs_url="/docs" if settings.docs_enabled else None,
+    redoc_url="/redoc" if settings.docs_enabled else None,
+    openapi_url="/openapi.json" if settings.docs_enabled else None,
 )
 
 # ── Middleware ────────────────────────────────────────────────────
-# CORS deve ser adicionado por último (LIFO → roda primeiro, outermost)
-app.add_middleware(RequestIDMiddleware)
+# Ordem (LIFO): o ÚLTIMO adicionado roda primeiro (outermost).
+# RequestID é o outermost para que até respostas curtas (413) tenham id.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-    ],
+    # Origens configuráveis (CORS_ORIGINS): em produção só o domínio real.
+    allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
+    # Lista explícita: `*` com credenciais amplia a superfície sem necessidade.
+    allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
 )
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(RequestIDMiddleware)
 
 # ── Handlers de erro ─────────────────────────────────────────────
 register_error_handlers(app)

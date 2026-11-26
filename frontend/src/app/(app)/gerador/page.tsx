@@ -148,6 +148,15 @@ function esc(s: string) {
     .replace(/'/g, "&#39;");
 }
 
+/**
+ * Só permite http(s) em href/src do HTML gerado. Sem isso, `javascript:`
+ * digitado num campo viraria link executável na prévia e no site exportado.
+ */
+function safeUrl(u: string): string {
+  const v = (u || "").trim();
+  return /^https?:\/\//i.test(v) ? v : "";
+}
+
 function bgAfterFitness(accent: string) {
   const enc = accent.replace("#", "%23");
   return `.bg::after{content:"";position:absolute;inset:0;opacity:.09;background-size:96px 96px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='96' height='96' viewBox='0 0 96 96'%3E%3Cg fill='none' stroke='${enc}' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M38 48h20M34 41v14M62 41v14M40 43v10M56 43v10'/%3E%3C/g%3E%3C/svg%3E")}`;
@@ -212,18 +221,21 @@ function getYoutubeId(url: string) {
 function generateHTML(profile: Profile, scheme: ColorScheme, fitness: boolean): string {
   const themeAttr = scheme.theme === "light" ? ' data-theme="light"' : "";
   const bioShort = (profile.bio || profile.nome || "Página Bio").slice(0, 150);
-  const icon = profile.favicon || profile.foto || "";
+  const photo = safeUrl(profile.foto);
+  const icon = safeUrl(profile.favicon) || photo;
   const bgAfter = fitness ? bgAfterFitness(scheme.accent) : "";
   const year = new Date().getFullYear();
 
   // hero background
-  const heroBg = profile.foto
-    ? `background-image:url('${profile.foto.replace(/'/g, "%27")}')`
+  const heroBg = photo
+    ? `background-image:url('${photo.replace(/'/g, "%27")}')`
     : `background-image:linear-gradient(to bottom,${scheme.accent} 0%,${scheme.bg} 100%)`;
 
   // filter out instagram/tiktok from links
   const filteredLinks = profile.links.filter((l) => {
-    const h = hostOf(l.url);
+    const href = safeUrl(l.url);
+    if (!href) return true; // link sem URL ainda é um botão desabilitado
+    const h = hostOf(href);
     return !h.includes("instagram.com") && !h.includes("tiktok.com");
   });
 
@@ -232,27 +244,31 @@ function generateHTML(profile: Profile, scheme: ColorScheme, fitness: boolean): 
   for (const [i, l] of filteredLinks.entries()) {
     const isPrimary = i === 0;
     const iconSvg = getIconSvg(l.icon, scheme.accent);
-    const noUrl = !l.url;
-    const hrefAttr = noUrl ? "" : `href="${esc(l.url)}" target="_blank" rel="noopener noreferrer"`;
+    const href = safeUrl(l.url);
+    const noUrl = !href;
+    const hrefAttr = noUrl ? "" : `href="${esc(href)}" target="_blank" rel="noopener noreferrer"`;
     const styleAttr = `--i:${i + 3}${noUrl ? ";opacity:.5;cursor:default" : ""}`;
     linksHtml += `<a class="btn${isPrimary ? " primary" : ""} reveal" style="${styleAttr}" ${hrefAttr}><span class="btn-ico">${iconSvg}</span><span class="labels"><span class="title">${esc(l.title || "Sem título")}</span>${l.subtitle ? `<span class="subtitle">${esc(l.subtitle)}</span>` : ""}</span><span class="arrow">${ICONS.arrow}</span></a>\n`;
   }
 
   // video card
   let videoHtml = "";
-  if (profile.video) {
-    const ytId = getYoutubeId(profile.video);
+  const videoUrl = safeUrl(profile.video);
+  if (videoUrl) {
+    const ytId = getYoutubeId(videoUrl);
     const thumb = ytId ? `https://img.youtube.com/vi/${ytId}/hqdefault.jpg` : "";
-    const embedUrl = ytId ? `https://www.youtube.com/embed/${ytId}` : profile.video;
+    const embedUrl = ytId ? `https://www.youtube.com/embed/${ytId}` : videoUrl;
     videoHtml = `<div class="video-card reveal" style="--i:${filteredLinks.length + 3}">${thumb ? `<img src="${esc(thumb)}" alt="Vídeo" loading="lazy">` : ""}<a class="play-link" href="${esc(embedUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Assistir ao vídeo"><span class="play"><svg viewBox="0 0 24 24" fill="#fff"><path d="M8 5l12 7-12 7z"/></svg></span></a><span class="caption">Assistir ao vídeo</span></div>`;
   }
 
   // social icons
   const SOCIAL_KEYS = ["instagram", "tiktok", "youtube", "spotify", "whatsapp", "x"];
   const socials: { url: string; key: string }[] = [];
-  if (profile.instagram) socials.push({ url: profile.instagram, key: "instagram" });
-  if (profile.tiktok) socials.push({ url: profile.tiktok, key: "tiktok" });
-  for (const u of (profile.outros || []).filter(Boolean)) {
+  const instagramUrl = safeUrl(profile.instagram);
+  const tiktokUrl = safeUrl(profile.tiktok);
+  if (instagramUrl) socials.push({ url: instagramUrl, key: "instagram" });
+  if (tiktokUrl) socials.push({ url: tiktokUrl, key: "tiktok" });
+  for (const u of (profile.outros || []).map(safeUrl).filter(Boolean)) {
     const h = hostOf(u);
     const key = SOCIAL_KEYS.find(
       (s) => h.includes(s) || (s === "x" && (h.includes("twitter.com") || h === "x.com")),
@@ -284,7 +300,7 @@ function generateHTML(profile: Profile, scheme: ColorScheme, fitness: boolean): 
 <meta property="og:type" content="profile">
 <meta property="og:title" content="${esc(profile.nome || "Página Bio")}">
 <meta property="og:description" content="${esc(bioShort)}">
-<meta property="og:image" content="${esc(profile.foto)}">
+<meta property="og:image" content="${esc(photo)}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="${scheme.bg}">
 <link rel="icon" href="${esc(icon)}">

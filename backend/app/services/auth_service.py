@@ -39,6 +39,18 @@ ACCESS_TOKEN_EXPIRE = timedelta(days=7)
 VERIFY_TOKEN_EXPIRE = timedelta(hours=24)
 RESET_TOKEN_EXPIRE = timedelta(minutes=60)
 
+# Hash usado só para GASTAR o mesmo tempo do bcrypt quando o e-mail não
+# existe — sem ele, a resposta mais rápida revelaria contas cadastradas
+# (enumeração por timing). Computado uma vez por processo.
+_DUMMY_HASH: str | None = None
+
+
+def _dummy_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+    return _DUMMY_HASH
+
 # Mensagem única para /forgot nos dois casos (conta existe ou não) —
 # resposta idêntica não revela quem tem conta cadastrada.
 _FORGOT_MESSAGE = (
@@ -69,19 +81,36 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 
 def create_access_token(user_id: int) -> str:
-    expires = datetime.now(timezone.utc) + ACCESS_TOKEN_EXPIRE
+    now = datetime.now(timezone.utc)
     return jwt.encode(
-        {"sub": str(user_id), "exp": expires},
+        {
+            "sub": str(user_id),
+            "iat": now,
+            "exp": now + ACCESS_TOKEN_EXPIRE,
+        },
         settings.secret_key,
         algorithm=ALGORITHM,
     )
 
 
 def decode_access_token(token: str) -> int | None:
-    """Decodifica o JWT e devolve o user_id; inválido/expirado → None."""
+    """Decodifica o JWT e devolve o user_id; inválido/expirado → None.
+
+    O python-jose NÃO suporta `options={"require": [...]}` (opção é ignorada
+    em silêncio — verificado: token assinado sem `exp` era aceito), então as
+    claims obrigatórias são conferidas explicitamente aqui. `algorithms`
+    restrito impede o ataque de troca de algoritmo (`alg: none`/RS256).
+    """
     try:
-        payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
-        return int(payload.get("sub", ""))
+        payload = jwt.decode(
+            token,
+            settings.secret_key,
+            algorithms=[ALGORITHM],
+        )
+        if payload.get("exp") is None or payload.get("sub") is None:
+            return None
+        user_id = int(payload.get("sub", ""))
+        return user_id if user_id > 0 else None
     except (JWTError, ValueError, TypeError):
         return None
 
@@ -115,8 +144,12 @@ class AuthService:
     def login(self, data: LoginRequest) -> TokenResponse:
         email = _normalize_email(data.email)
         user = self.repo.find_by_email(email)
-        # Mensagem idêntica nos dois casos (anti-enumeração de contas).
-        if not user or not verify_password(data.password, user.password_hash):
+        # Mensagem idêntica nos dois casos (anti-enumeração de contas) e
+        # verificação de hash sempre executada (anti-enumeração por timing).
+        if not user:
+            verify_password(data.password, _dummy_hash())
+            raise UnauthorizedError("E-mail ou senha incorretos")
+        if not verify_password(data.password, user.password_hash):
             raise UnauthorizedError("E-mail ou senha incorretos")
         if not user.email_verified:
             raise ForbiddenError(

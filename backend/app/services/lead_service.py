@@ -9,10 +9,12 @@ class LeadService:
         self.repo = repo
 
     def create_lead(self, data: LeadCreate) -> LeadResponse:
-        # Verificação simples: se já existir lead com mesmo Instagram, retorna-o
-        existing = self.repo.find_by_instagram(data.instagram)
-        if existing:
-            return LeadResponse.model_validate(existing)
+        # Dedupe SÓ quando há Instagram: sem ele, a busca por string vazia
+        # casaria com qualquer lead do usuário (criação viraria no-op).
+        if data.instagram and data.instagram.strip():
+            existing = self.repo.find_by_instagram(data.instagram)
+            if existing:
+                return LeadResponse.model_validate(existing)
         lead = self.repo.create(data)
         return LeadResponse.model_validate(lead)
 
