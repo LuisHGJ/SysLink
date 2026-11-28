@@ -1,0 +1,13 @@
+node_modules
+.next
+*.log
+Dockerfile
+.dockerignore
+.git
+.gitignore
+README.md
+package-lock.json
+.env*
+*.config.*
+biome.json
+biome.jsonb

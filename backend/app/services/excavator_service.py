@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import traceback
+import unicodedata
 from urllib.parse import urlparse
 
 import httpx
@@ -57,13 +58,16 @@ _CLASSIFY_SYSTEM_PROMPT = """\
 Você é um classificador de leads para um CRM brasileiro. Receberá uma lista de \
 perfis REAIS do Instagram já buscados. Para cada perfil, classifique:
 
-1. "produto": qual serviço digital ele provavelmente precisa:
+1. "produto": qual serviço digital ele provavelmente precisa. Copie \
+EXATAMENTE uma das strings abaixo (maiúsculas, plural e acento como estão) — \
+valores fora desta lista não são aceitos pelo CRM:
    - "Portfólio" (freelancer, artista, fotógrafo que precisa mostrar trabalhos)
-   - "página de venda" (negócio que vende produto/serviço)
+   - "Página de vendas" (negócio que vende produto/serviço)
    - "Sistema" (empresa que precisa de ferramenta/sistema)
-   - "link tree" (perfil pessoal/criador que precisa de página de links)
+   - "Link Tree" (perfil pessoal/criador que precisa de página de links)
 
-2. "dificuldade": facilidade de abordagem:
+2. "dificuldade": facilidade de abordagem — use EXATAMENTE "Fácil", "Médio" \
+ou "Difícil":
    - "Fácil" (perfil pequeno, engajamento pessoal, provavelmente acessível)
    - "Médio" (negócio estabelecido, mas não grande empresa)
    - "Difícil" (empresa grande, perfil verificado, muitos seguidores)
@@ -80,6 +84,50 @@ Responda APENAS com JSON válido, sem markdown:
 
 # Campos extraídos do Apify
 _ApifyProfile = dict  # typing simplificado
+
+
+# ── Normalização para os enums do CRM ─────────────────────────────
+# A IA pode voltar com a string fora do enum (o prompt já pede a forma
+# exata, mas o modelo erra). Sem isto, `POST /leads` devolve 422
+# "valor não permitido" e o "Aceitar todos" do Escavador falha em TODOS
+# os cards. Chave de comparação: minúsculo e sem acento.
+_PRODUTO_CANONICO = {
+    "portfolio": "Portfólio",
+    "pagina de venda": "Página de vendas",
+    "pagina de vendas": "Página de vendas",
+    "sistema": "Sistema",
+    "link tree": "Link Tree",
+    "linktree": "Link Tree",
+}
+
+_DIFICULDADE_CANONICA = {
+    "facil": "Fácil",
+    "medio": "Médio",
+    "media": "Médio",
+    "dificil": "Difícil",
+}
+
+
+def _slug(value) -> str:
+    """'Página de Vendas' → 'pagina de vendas' (minúsculo, sem acento)."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKD", str(value))
+    return text.encode("ascii", "ignore").decode("ascii").strip().lower()
+
+
+def _normalize_produto(value) -> str:
+    """Devolve o valor exato de `ProdutoEnum`; desconhecido → 'Portfólio'.
+
+    O default é o mesmo de quando não há classificação (nenhum lead fica
+    sem `produto` — o campo é obrigatório no schema).
+    """
+    return _PRODUTO_CANONICO.get(_slug(value), "Portfólio")
+
+
+def _normalize_dificuldade(value) -> str:
+    """Devolve o valor exato de `DificuldadeEnum`; desconhecido → 'Médio'."""
+    return _DIFICULDADE_CANONICA.get(_slug(value), "Médio")
 
 
 class ExcavatorService:
@@ -108,9 +156,15 @@ class ExcavatorService:
             classifications = [None] * len(profiles)
 
         # 3. Combina dados reais + classificação
+        # As fontes podem mandar `null` em campo opcional (a Apify muda o
+        # schema do actor sem avisar). `.get(chave, default)` NÃO cobre
+        # null — o default só vale para chave ausente — e o None vazava
+        # para o ExcavateResponse (500 no /excavate).
         results = []
         for i, profile in enumerate(profiles):
             cls = classifications[i] if i < len(classifications) else None
+            cls = cls or {}
+            confianca = cls.get("confianca")
             results.append(
                 {
                     "instagram": f"@{profile['username']}",
@@ -118,15 +172,19 @@ class ExcavatorService:
                     or profile.get("username", ""),
                     "empresa": profile.get("fullName"),
                     "contato": self._extract_contact(profile),
-                    "produto": (cls or {}).get("produto", "Portfólio"),
-                    "dificuldade": (cls or {}).get("dificuldade", "Médio"),
-                    "confianca": float((cls or {}).get("confianca", 0.5)),
-                    "seguidores": profile.get("followersCount", 0),
-                    "bio": profile.get("biography", ""),
-                    "categoria": profile.get("businessCategoryName", ""),
-                    "verificado": profile.get("verified", False),
-                    "negocio": profile.get("isBusinessAccount", False),
-                    "url": profile.get("url", ""),
+                    "produto": _normalize_produto(cls.get("produto")),
+                    "dificuldade": _normalize_dificuldade(
+                        cls.get("dificuldade")
+                    ),
+                    "confianca": (
+                        float(confianca) if confianca is not None else 0.5
+                    ),
+                    "seguidores": profile.get("followersCount") or 0,
+                    "bio": profile.get("biography") or "",
+                    "categoria": profile.get("businessCategoryName") or "",
+                    "verificado": profile.get("verified") or False,
+                    "negocio": profile.get("isBusinessAccount") or False,
+                    "url": profile.get("url") or "",
                 }
             )
 
@@ -274,7 +332,10 @@ class ExcavatorService:
 
         run_input = {
             "search": niche,
-            "searchType": "profiles",
+            # O actor `apify/instagram-search-scraper` mudou o schema em
+            # 2026-11-17: searchType só aceita "place"|"user"|"hashtag"|
+            # "popular" — "profiles" devolvia 400 e derrubava o /excavate.
+            "searchType": "user",
             "searchLimit": min(count, 250),
         }
 

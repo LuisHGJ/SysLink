@@ -680,3 +680,255 @@ class TestExcavateParallelSources:
         detail = res.json()["detail"]
         assert "APIFY_API_TOKEN" in detail
         assert "TAVILY_API_KEY" in detail
+
+
+# ─── Campos null vindos das fontes (regressão) ──────────────────
+class TestNullFieldsFromSources:
+    """A Apify passou a enviar `null` em campos opcionais (2026-11-17).
+
+    `dict.get(chave, default)` NÃO cobre valor null — o default só vale
+    quando a chave está AUSENTE. O None vazava para o `ExcavateResponse`
+    (`categoria: str`) e derrubava o /excavate com 500.
+    """
+
+    def test_null_fields_do_not_break_response(self, client, monkeypatch):
+        from app.services.excavator_service import ExcavatorService
+
+        profile = _lead_profile("contanula")
+        profile.update(
+            {
+                "fullName": None,
+                "biography": None,
+                "businessCategoryName": None,
+                "followersCount": None,
+                "isBusinessAccount": None,
+                "verified": None,
+                "url": None,
+            }
+        )
+        _mock_sources(monkeypatch, apify_profiles=[profile])
+
+        async def fake_classify(self, niche, profiles):
+            return [None] * len(profiles)
+
+        monkeypatch.setattr(ExcavatorService, "_ai_classify", fake_classify)
+
+        res = client.post(
+            "/api/v1/excavate", json={"nicho": "pizzaria", "quantidade": 1}
+        )
+
+        assert res.status_code == 200
+        lead = res.json()["resultados"][0]
+        # Nome cai para o username; o resto vira o default do schema.
+        assert lead["nome"] == "contanula"
+        assert lead["empresa"] is None
+        assert lead["bio"] == ""
+        assert lead["categoria"] == ""
+        assert lead["seguidores"] == 0
+        assert lead["negocio"] is False
+        assert lead["verificado"] is False
+        assert lead["url"] == ""
+
+    def test_null_classification_fields_use_defaults(self, client, monkeypatch):
+        """Classificação IA com campos null não pode quebrar a resposta."""
+        from app.config import settings
+        from app.services.excavator_service import ExcavatorService
+
+        _mock_sources(monkeypatch, apify_profiles=[_lead_profile("semcls")])
+        # Só assim `excavate` chama a classificação (senão cai no ramo sem IA).
+        monkeypatch.setattr(settings, "openrouter_api_key", "sk-test")
+
+        async def fake_classify(self, niche, profiles):
+            return [
+                {"produto": None, "dificuldade": None, "confianca": None}
+            ] * len(profiles)
+
+        monkeypatch.setattr(ExcavatorService, "_ai_classify", fake_classify)
+
+        res = client.post(
+            "/api/v1/excavate", json={"nicho": "pizzaria", "quantidade": 1}
+        )
+
+        assert res.status_code == 200
+        lead = res.json()["resultados"][0]
+        assert lead["produto"] == "Portfólio"
+        assert lead["dificuldade"] == "Médio"
+        assert lead["confianca"] == 0.5
+
+
+# ─── Valores de enum na classificação (regressão) ───────────────
+class TestClassificationEnumValues:
+    """O `produto` da IA precisa bater EXATAMENTE com `ProdutoEnum`.
+
+    O prompt pedia "página de venda"/"link tree" (minúsculo, singular)
+    enquanto o enum aceita "Página de vendas"/"Link Tree" → a IA obedecia
+    o prompt e o `POST /leads` respondia 422 "valor não permitido",
+    derrubando o "Aceitar todos" (8 de 8).
+    """
+
+    @pytest.mark.parametrize(
+        ("bruto", "esperado"),
+        [
+            ("Portfólio", "Portfólio"),
+            ("portfolio", "Portfólio"),
+            ("Página de vendas", "Página de vendas"),
+            ("página de venda", "Página de vendas"),
+            ("Pagina de Vendas", "Página de vendas"),
+            ("Sistema", "Sistema"),
+            ("Link Tree", "Link Tree"),
+            ("link tree", "Link Tree"),
+            ("Linktree", "Link Tree"),
+            (None, "Portfólio"),
+            ("", "Portfólio"),
+            ("Site institucional", "Portfólio"),  # desconhecido → default
+        ],
+    )
+    def test_normalize_produto(self, bruto, esperado):
+        from app.services.excavator_service import _normalize_produto
+
+        assert _normalize_produto(bruto) == esperado
+
+    @pytest.mark.parametrize(
+        ("bruto", "esperado"),
+        [
+            ("Fácil", "Fácil"),
+            ("facil", "Fácil"),
+            ("Médio", "Médio"),
+            ("media", "Médio"),
+            ("Difícil", "Difícil"),
+            ("dificil", "Difícil"),
+            (None, "Médio"),
+            ("Impossível", "Médio"),
+        ],
+    )
+    def test_normalize_dificuldade(self, bruto, esperado):
+        from app.services.excavator_service import _normalize_dificuldade
+
+        assert _normalize_dificuldade(bruto) == esperado
+
+    def test_excavate_returns_enum_valid_values(self, client, monkeypatch):
+        """O /excavate só emite valores que o POST /leads aceita."""
+        from app.config import settings
+        from app.services.excavator_service import ExcavatorService
+
+        _mock_sources(
+            monkeypatch,
+            apify_profiles=[_lead_profile("pizzashop"), _lead_profile("criador")],
+        )
+        monkeypatch.setattr(settings, "openrouter_api_key", "sk-test")
+
+        async def fake_classify(self, niche, profiles):
+            # Exatamente o que o prompt antigo pedia (fora do enum).
+            return [
+                {"produto": "página de venda", "dificuldade": "facil", "confianca": 0.9},
+                {"produto": "link tree", "dificuldade": "média", "confianca": 0.8},
+            ]
+
+        monkeypatch.setattr(ExcavatorService, "_ai_classify", fake_classify)
+
+        res = client.post(
+            "/api/v1/excavate", json={"nicho": "pizzaria", "quantidade": 2}
+        )
+        assert res.status_code == 200
+        leads = res.json()["resultados"]
+        assert [l["produto"] for l in leads] == ["Página de vendas", "Link Tree"]
+        assert [l["dificuldade"] for l in leads] == ["Fácil", "Médio"]
+
+        # E a cadeia completa: o mesmo payload passa na API de leads.
+        for lead in leads:
+            create = client.post(
+                "/api/v1/leads",
+                json={
+                    "nome": lead["nome"],
+                    "empresa": lead["empresa"],
+                    "contato": lead["contato"],
+                    "instagram": lead["instagram"],
+                    "produto": lead["produto"],
+                    "dificuldade": lead["dificuldade"],
+                    "status": "Não contatado",
+                    "motivo_perda": None,
+                    "ultimo_contato": None,
+                    "arquivos": [],
+                },
+            )
+            assert create.status_code == 201, create.json()
+
+
+# ─── Contrato de input da Apify (regressão) ──────────────────────
+class TestApifyRunInput:
+    """O input enviado ao actor precisa seguir o schema ATUAL do Apify.
+
+    Regressão de 2026-11-17: `searchType: "profiles"` foi removido do
+    `apify/instagram-search-scraper` (só aceita "place"|"user"|
+    "hashtag"|"popular") → 400 → 502 em TODO /excavate.
+    """
+
+    def test_sends_current_schema(self, monkeypatch):
+        from app.config import settings
+        from app.services.excavator_service import ExcavatorService
+
+        captured: dict = {}
+
+        class FakeActor:
+            def call(self, run_input=None):
+                captured["run_input"] = run_input
+                return {"defaultDatasetId": "ds-1"}
+
+        class FakeDataset:
+            def iterate_items(self):
+                return iter([{"username": "academia_fit"}])
+
+        class FakeClient:
+            def __init__(self, token):
+                captured["token"] = token
+
+            def actor(self, actor_id):
+                captured["actor_id"] = actor_id
+                return FakeActor()
+
+            def dataset(self, dataset_id):
+                captured["dataset_id"] = dataset_id
+                return FakeDataset()
+
+        monkeypatch.setattr(settings, "apify_api_token", "apify-test")
+        monkeypatch.setattr("apify_client.ApifyClient", FakeClient)
+
+        profiles = ExcavatorService()._apify_search("academia", 30)
+
+        assert captured["run_input"]["searchType"] == "user"
+        assert captured["run_input"]["search"] == "academia"
+        assert captured["run_input"]["searchLimit"] == 30
+        assert profiles == [{"username": "academia_fit"}]
+
+    def test_search_limit_is_capped_at_250(self, monkeypatch):
+        """searchLimit aceita no máximo 250 no schema do actor."""
+        from app.config import settings
+        from app.services.excavator_service import ExcavatorService
+
+        captured: dict = {}
+
+        class FakeActor:
+            def call(self, run_input=None):
+                captured["run_input"] = run_input
+                return {"defaultDatasetId": "ds-1"}
+
+        class FakeDataset:
+            def iterate_items(self):
+                return iter([])
+
+        class FakeClient:
+            def __init__(self, token):
+                pass
+
+            def actor(self, actor_id):
+                return FakeActor()
+
+            def dataset(self, dataset_id):
+                return FakeDataset()
+
+        monkeypatch.setattr(settings, "apify_api_token", "apify-test")
+        monkeypatch.setattr("apify_client.ApifyClient", FakeClient)
+
+        ExcavatorService()._apify_search("academia", 500)
+
+        assert captured["run_input"]["searchLimit"] == 250

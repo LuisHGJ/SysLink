@@ -116,6 +116,18 @@
   background: var(--color-primary-hover);
 }
 
+/* Quando a classe cai num <a> (ex.: "Ir para o login"), o `a:hover`
+   global tem especificidade maior e trocava a cor do texto pela do
+   fundo — o texto ficava invisível. Mantém o contraste. */
+a.button,
+a.button:hover,
+a.button:focus-visible {
+  display: inline-block;
+  color: var(--color-primary-contrast);
+  text-align: center;
+  text-decoration: none;
+}
+
 .button:disabled {
   opacity: 0.6;
   cursor: not-allowed;

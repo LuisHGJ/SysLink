@@ -3,7 +3,7 @@ import Script from "next/script";
 import "../styles/global.css";
 
 export const metadata: Metadata = {
-  title: "SysLink — CRM",
+  title: "SysLink - CRM",
   description: "CRM de gestão de leads e funil de vendas",
   icons: {
     icon: "/logo.ico",

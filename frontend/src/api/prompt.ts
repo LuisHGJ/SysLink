@@ -66,7 +66,7 @@ Para isso, copie o MODELO abaixo por inteiro e altere somente o que as regras ma
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
 <title>Nome do Cliente</title>
-<meta name="description" content="Links de Nome do Cliente — frase curta da bio.">
+<meta name="description" content="Links de Nome do Cliente. frase curta da bio.">
 <meta property="og:type" content="profile">
 <meta property="og:title" content="Nome do Cliente">
 <meta property="og:description" content="Links de Nome do Cliente.">

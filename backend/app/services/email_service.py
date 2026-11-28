@@ -54,7 +54,7 @@ async def send_verification_email(to: str, token: str) -> None:
     link = f"{settings.frontend_url}/confirmar?token={token}"
     await send_email(
         to,
-        "Confirme seu e-mail — SysLink",
+        "Confirme seu e-mail. SysLink",
         f"""<html><body style="font-family:sans-serif;color:#18181b;">
 <h2>Confirme seu e-mail</h2>
 <p>Olá! Para ativar sua conta no SysLink, clique no botão abaixo:</p>
@@ -81,7 +81,7 @@ async def send_password_reset_email(to: str, token: str) -> None:
     link = f"{settings.frontend_url}/redefinir-senha?token={token}"
     await send_email(
         to,
-        "Recuperação de senha — SysLink",
+        "Recuperação de senha. SysLink",
         f"""<html><body style="font-family:sans-serif;color:#18181b;">
 <h2>Recuperação de senha</h2>
 <p>Recebemos uma solicitação para redefinir sua senha. Clique abaixo:</p>

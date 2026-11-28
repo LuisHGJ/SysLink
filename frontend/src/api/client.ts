@@ -71,8 +71,7 @@ function problemMessage(body: ProblemBody, status: number): string {
   return STATUS_MESSAGES[status] ?? `Erro inesperado na API (${status}).`;
 }
 
-/**
- * Erro de API com o status HTTP anexado — permitem tratos específicos
+/** Erro de API com o status HTTP anexado — permitem tratos específicos
  * nas páginas (ex.: 409 no cadastro → sugerir reenvio de confirmação).
  * Estende Error, então `err instanceof Error` continua valendo.
  */
@@ -119,7 +118,6 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 }
 
 // ─── CRUD ────────────────────────────────────────────────────────
-
 export const leadsApi = {
   list: () => request<Lead[]>("/api/v1/leads"),
 
@@ -146,8 +144,85 @@ export const leadsApi = {
   remove: (id: number) => request<void>(`/api/v1/leads/${id}`, { method: "DELETE" }),
 };
 
-// ─── Export CSV ──────────────────────────────────────────────────
+// ─── Configurações (tela de abordagem) ───────────────────────────
 
+/** Configurações do usuário: preço do site de bio + dados do vendedor. */
+export interface UserSettings {
+  preco: number | null;
+  nome_vendedor: string | null;
+  empresa: string | null;
+  tom_voz: string | null;
+}
+
+/** Atualização parcial — `null` limpa o campo. */
+export type SettingsUpdate = Partial<UserSettings>;
+export const settingsApi = {
+  get: () => request<UserSettings>("/api/v1/settings"),
+
+  update: (data: SettingsUpdate) =>
+    request<UserSettings>("/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+};
+
+// ─── Conversa / Histórico ────────────────────────────────────────
+
+export interface ChatMessage {
+  autor: "cliente" | "vendedor";
+  texto: string;
+}
+
+/** Mensagem persistida no histórico — o `raciocinio` completa o card da IA. */
+export interface StoredMessage extends ChatMessage {
+  raciocinio?: string | null;
+}
+
+export interface SavedMessage {
+  autor: "cliente" | "vendedor";
+  texto: string;
+  lead_id?: number | null;
+  raciocinio?: string | null;
+}
+
+/** Carrega o histórico da conversa com um lead (404 se o lead não for seu). */
+export async function loadConversation(leadId: number): Promise<StoredMessage[]> {
+  return request<StoredMessage[]>(`/api/v1/messages/lead/${leadId}`);
+}
+
+/** Salva uma mensagem avulsa no histórico (abertura da conversa). */
+export async function saveMessage(data: SavedMessage): Promise<StoredMessage> {
+  return request<StoredMessage>("/api/v1/messages", {
+    method: "POST",
+    body: JSON.stringify(data),
+  });
+}
+
+/** Apaga toda a conversa com o lead ("Nova conversa"). */
+export async function clearConversation(leadId: number): Promise<void> {
+  await request<void>(`/api/v1/messages/lead/${leadId}`, { method: "DELETE" });
+}
+
+/** Resumo de uma conversa com histórico (painel "Leads" da Abordagem). */
+export interface ConversationSummary {
+  lead_id: number;
+  nome: string;
+  empresa: string | null;
+  instagram: string | null;
+  produto: string;
+  status: string;
+  /** Quantidade de mensagens trocadas. */
+  total: number;
+  /** Última atividade (a lista vem ordenada da mais recente). */
+  ultima_em: string | null;
+}
+
+/** Leads com histórico de conversa, da atividade mais recente para a mais antiga. */
+export async function listConversations(): Promise<ConversationSummary[]> {
+  return request<ConversationSummary[]>("/api/v1/messages/conversations");
+}
+
+// ─── Export CSV ──────────────────────────────────────────────────
 export async function exportCSV(): Promise<void> {
   let res: Response;
   try {

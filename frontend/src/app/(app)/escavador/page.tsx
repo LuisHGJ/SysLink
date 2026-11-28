@@ -72,7 +72,7 @@ export default function EscavadorPage() {
         );
       } else {
         setSummary(
-          `${resultados.length} perfil${resultados.length !== 1 ? "s" : ""} encontrado${resultados.length !== 1 ? "s" : ""} para "${nicho}"`,
+          `${resultados.length} perfil${resultados.length !== 1 ? "is" : ""} encontrado${resultados.length !== 1 ? "s" : ""} para "${nicho}"`,
         );
       }
     } catch (err) {
@@ -155,7 +155,7 @@ export default function EscavadorPage() {
         <div>
           <h1 className={styles.title}>Escavador</h1>
           <p className={styles.subtitle}>
-            Buscador de leads com IA — informe um nicho e encontre perfis do Instagram
+            Buscador de leads com IA. Informe um nicho e encontre perfis do Instagram
           </p>
         </div>
         {quota?.ativa && (

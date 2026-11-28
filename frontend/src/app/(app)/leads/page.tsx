@@ -4,9 +4,10 @@ import { exportCSV, leadsApi } from "@/api/client";
 import type { Lead, LeadCreate, LeadPatch } from "@/api/types";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { DificuldadeBadge } from "@/components/DificuldadeBadge";
-import { EditIcon, TrashIcon } from "@/components/Icons";
+import { EditIcon, MessageIcon, TrashIcon } from "@/components/Icons";
 import { LeadModal } from "@/components/LeadModal";
 import { StatusBadge } from "@/components/StatusBadge";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import styles from "./page.module.css";
 
@@ -49,6 +50,7 @@ export default function LeadsPage() {
   const [deleting, setDeleting] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Lead | null>(null);
   const [copied, setCopied] = useState<number | null>(null);
+  const router = useRouter();
 
   // ─── Carregar leads ───────────────────────────────────────────
   const loadLeads = useCallback(async () => {
@@ -343,6 +345,15 @@ export default function LeadsPage() {
                     )}
                   </td>
                   <td className={styles.actionsCell}>
+                    <button
+                      type="button"
+                      className={styles.actionBtn}
+                      onClick={() => router.push(`/abordagem?lead=${lead.id}`)}
+                      aria-label="Enviar mensagem para este lead"
+                      title="Enviar mensagem"
+                    >
+                      <MessageIcon size={18} />
+                    </button>
                     <button
                       type="button"
                       className={styles.actionBtn}
