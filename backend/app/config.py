@@ -47,6 +47,16 @@ class Settings(BaseSettings):
     ai_model: str = "nvidia/nemotron-3.5-lightning:free"
     ai_chat_model: str = "nvidia/nemotron-3.5-lightning:free"
 
+    # ── Embeddings (RAG sobre a base de leads) ───────────────────
+    # Qualquer API compatível com POST /embeddings do OpenAI. Sem chave,
+    # o RAG continua funcionando só com a busca lexical.
+    embedding_api_key: str = ""
+    embedding_base_url: str = "https://api.openai.com/v1"
+    embedding_model: str = "text-embedding-3-small"
+    # Precisa bater com a coluna vector(N). Trocar exige reindexar a base.
+    embedding_dimensions: int = 1536
+    embedding_timeout_seconds: int = 20
+
     # ── Apify (scraping Instagram) ───────────────────────────────
     apify_api_token: str = ""
     apify_actor_id: str = "apify/instagram-search-scraper"

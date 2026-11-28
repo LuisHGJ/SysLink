@@ -5,6 +5,9 @@ uvicorn[standard]==0.34.0
 # ─── Banco de Dados ─────────────────────────────────────────────
 sqlalchemy==2.0.36
 psycopg2-binary==2.9.10
+# Tipo `vector` do pgvector para SQLAlchemy (RAG sobre os leads).
+# A extensão no banco vem da imagem pgvector/pgvector:pg16 (docker-compose).
+pgvector==0.3.6
 apify-client==1.8.1
 # apify-client 1.8.x importa apify_shared.utils.ignore_docs, que sumiu na 2.x.
 # Sem teto, o pip instala a 2.3.0 e TODO /excavate volta 502 no import.

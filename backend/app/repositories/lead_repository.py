@@ -5,7 +5,9 @@ Todas as queries são filtradas por `user_id`: um lead pertence a um
 """
 from sqlalchemy.orm import Session
 
+from app.models.lead_chunk_model import LeadChunk
 from app.models.lead_model import Lead
+from app.models.message_model import Message
 from app.schemas.lead_schema import LeadCreate, LeadPatch, LeadUpdate
 
 
@@ -53,6 +55,20 @@ class LeadRepository:
     def get_by_id(self, lead_id: int) -> Lead | None:
         return self._scoped().filter(Lead.id == lead_id).first()
 
+    def without_chunks(self) -> list[Lead]:
+        """Leads do usuário que ainda NÃO têm nenhum chunk no índice do RAG.
+
+        Backfill preguiçoso: uma query com EXISTS correlacionado devolve só
+        o que falta. Base já indexada → lista vazia, sem carregar os leads
+        na memória (diferente de comparar contagens depois de `list_all`).
+        """
+        indexado = (
+            self.db.query(LeadChunk.id)
+            .filter(LeadChunk.lead_id == Lead.id)
+            .exists()
+        )
+        return self._scoped().filter(~indexado).all()
+
     def update(self, lead_id: int, data: LeadUpdate) -> Lead | None:
         lead = self.get_by_id(lead_id)
         if not lead:
@@ -78,6 +94,16 @@ class LeadRepository:
         lead = self.get_by_id(lead_id)
         if not lead:
             return False
+        # O histórico (messages.lead_id) e o índice do RAG
+        # (lead_chunks.lead_id) têm FK para leads e o banco não tem
+        # ON DELETE CASCADE — sem apagar junto, deletar um lead com
+        # conversa viraria IntegrityError (500).
+        self.db.query(Message).filter(
+            Message.lead_id == lead_id, Message.user_id == self.user_id
+        ).delete(synchronize_session=False)
+        self.db.query(LeadChunk).filter(
+            LeadChunk.lead_id == lead_id, LeadChunk.user_id == self.user_id
+        ).delete(synchronize_session=False)
         self.db.delete(lead)
         self.db.commit()
         return True

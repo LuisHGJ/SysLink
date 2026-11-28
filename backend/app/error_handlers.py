@@ -17,6 +17,9 @@ _VALIDATION_MESSAGES: dict[str, str] = {
     "string_type": "deve ser texto",
     "string_too_short": "conteúdo curto demais",
     "string_too_long": "conteúdo longo demais",
+    # Listas (ex.: histórico de mensagens) usam too_short/too_long.
+    "too_short": "conteúdo curto demais",
+    "too_long": "conteúdo longo demais",
     "string_pattern_mismatch": "formato inválido",
     "int_type": "deve ser um número inteiro",
     "int_parsing": "deve ser um número inteiro",

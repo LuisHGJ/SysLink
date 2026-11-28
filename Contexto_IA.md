@@ -1,7 +1,7 @@
 # Contexto_IA.md — Documentação Técnica do Projeto SysLink
 
 > Arquivo de contexto para IA — atualizar a cada mudança significativa na base do projeto.
-> Última atualização: 2026-11-19 (v0.3.7 — travessões "—" removidos de TODO texto visível da UI, substituídos por ponto ou vírgula; comentários de código e o placeholder "—" das células vazias da tabela de Leads ficam como estão; textos internos de prompt (`prompts/abordagem.md`) mantidos; v0.3.6 — Abordagem: switch Config/Leads na coluna esquerda; painel lista as conversas com histórico (`GET /messages/conversations`) e o clique abre a conversa do lead ao lado via estado `leadId` + `?lead=` na URL; 233 testes backend passando)
+> Última atualização: 2026-11-24 (v0.4.0 — Fase 1 do roadmap de IA: RAG sobre a base de leads com **pgvector**. Tabela `lead_chunks` (ficha + blocos de conversa) com embedding, busca **híbrida** (vetorial `<=>` + lexical FTS em português) fundida por **RRF**, endpoints `POST /api/v1/rag/search` e `/rag/reindex`, e o bloco do copiloto montado por retrieval (ficha fixada + casos semelhantes). O índice acompanha a conversa: cada reply sincroniza o lead alvo de forma incremental (só o chunk novo é embedado). Banco: imagem `pgvector/pgvector:pg16`. **258 testes + 6 de integração do pgvector** — ver §3.12)
 
 ---
 
@@ -13,7 +13,7 @@
 |--------|-----------|
 | Frontend | Next.js 15 (App Router) + TypeScript |
 | Backend | FastAPI (Python 3.12) |
-| Banco | PostgreSQL 16 |
+| Banco | PostgreSQL 16 + pgvector (busca vetorial do RAG) |
 | Orquestração | Docker Compose (arquivo único na raiz) |
 | Secrets | `.env` na raiz (nunca commitado) |
 | Lint/Format | Biome (frontend) |
@@ -21,6 +21,7 @@
 | Navegação | Sidebar fixa (Leads / Escavador / Gerador / Abordagem) + alternador de tema + sair |
 | Auth | Multi-usuário: JWT 7 dias (python-jose) + bcrypt (passlib) + verificação de e-mail via Resend |
 | IA | OpenRouter — Nemotron (`nvidia/nemotron-3.5-lightning:free`) |
+| RAG | pgvector no Postgres + busca híbrida (vetorial + lexical, RRF); embeddings opcionais |
 | Scraping | Apify — `apify/instagram-search-scraper` |
 | Busca web | Tavily — `POST /search` restrito a `instagram.com` (Escavador, em paralelo à Apify) |
 | Ícones | `lucide-react` (genéricos) + `simple-icons` (marcas) |
@@ -325,13 +326,14 @@ Padrão único em **todos** os endpoints — corpo `application/problem+json`:
 ### 3.10 Abordagem (rota `/abordagem`) — copiloto de vendas
 
 - **Função:** o vendedor cola a mensagem do CLIENTE e a IA devolve a próxima mensagem do vendedor (raciocínio curto + texto pronto para copiar). Tela em duas colunas: **configuração à esquerda** (preço, nome, empresa, tom de voz) + **chat à direita** (histórico Cliente/Sugestão com botão Copiar e "Nova conversa"). **Não é chatbot com o cliente** — quem envia é o vendedor.
-- **Novo recurso — botão "Enviar mensagem" por lead:** cada row da tabela de leads tem um ícone de mensagem `💬` que, ao ser clicado, abre `/abordagem?lead=<id>`. O backend carrega a ficha completa do lead (nome, empresa, instagram, contato, produto, dificuldade, status, último contato) via `LeadRepository` (já filtrado por `user_id`). A ficha é injetada no system prompt via `render_lead_block()` — a IA sabe exatamente com quem está falando e o contexto começa com "DADOS DO LEAD". Se o `lead_id` for inválido, não pertencer ao usuário ou não existir → **404** (não pode ser spoofed). O chip no topo do header mostra "Carregando lead..." enquanto a busca roda; ao carregar, exibe o nome/empresa do lead.
-- **Arquitetura do "RAG" — deliberadamente simples (sem pgvector, sem embeddings):**
-  - a base é **1 produto + 1 script** → `backend/app/prompts/abordagem.md` (produto, etapas da abordagem, objeções, tom, regra de ouro) é lido **INTEIRO** no system prompt (`_load_context()` com `lru_cache`) — fatiar e buscar só adicionaria falha de retrieval;
+- **Novo recurso — botão "Enviar mensagem" por lead:** cada row da tabela de leads tem um ícone de mensagem `💬` que, ao ser clicado, abre `/abordagem?lead=<id>`. O backend carrega a ficha completa do lead (nome, empresa, instagram, contato, produto, dificuldade, status, último contato) via `LeadRepository` (já filtrado por `user_id`). O bloco do lead no system prompt é montado por RAG (`RagService.build_context_block`), com `render_lead_block()` (ficha direta) como fallback — a IA sabe exatamente com quem está falando e o contexto começa com "DADOS DO LEAD". Se o `lead_id` for inválido, não pertencer ao usuário ou não existir → **404** (não pode ser spoofed). O chip no topo do header mostra "Carregando lead..." enquanto a busca roda; ao carregar, exibe o nome/empresa do lead.
+- **Arquitetura do contexto (v0.4.0 — RAG de verdade na base de leads, ver §3.12):**
+  - o **script de vendas** (`backend/app/prompts/abordagem.md`: 1 produto + 1 script, com etapas da abordagem, objeções, tom e regra de ouro) é lido **INTEIRO** no system prompt (`_load_context()` com `lru_cache`) — fatiar e buscar só adicionaria falha de retrieval;
   - preço/nome/empresa/tom são **dado estruturado**: vivem em `user_settings` e são **injetados** no bloco `DADOS DO VENDEDOR` (`render_system_prompt()`), nunca "buscados" pela IA — injeção não tem etapa que devolva valor desatualizado;
+  - **base de leads — RECUPERADA por RAG (`RagService`):** a ficha do lead alvo vem **fixada** (chunk `ficha` buscado pelo `lead_id`, não montado à mão) e os **casos semelhantes** vêm do retrieval híbrido a partir da fala atual do cliente, com `exclude_lead_id` para não repetir o próprio lead. Antes a ficha do alvo era sempre injetada e nenhum outro lead entrava no prompt; hoje o bloco é montado por busca, com fallback para a ficha direta se o índice falhar. O índice é sincronizado a cada reply (incremental por `content_hash`); detalhes em §3.12;
   - **guardrail determinístico pós-geração:** `extract_prices()` / `assert_prices_ok()` comparam TODO valor monetário (`R$ 97`, `1.200,00`, `97 reais`) de `mensagem` **e** `raciocinio` com o preço configurado — divergiu → `ExternalServiceError` (502) em vez de mensagem errada; **sem preço configurado, qualquer valor citado é bloqueado**;
   - saída JSON `{"raciocinio", "mensagem"}` com parse tolerante a ```` ```json ```` (mesmo padrão da classificação do Escavador); `temperature 0.4`, `max_tokens 1200`, `reasoning` desabilitado.
-- **Novo recurso — `lead_id` no `POST /api/v1/messages/reply`:** o payload agora aceita opcionalmente `lead_id`. Quando informado, o `MessageService` (que recebe `LeadRepository` já escopado por `user_id`) carrega a ficha e a injeta no prompt. `lead_id` alheio → 404; `lead_id` inexistente → 404; tipo int `ge=1`, `extra="forbid"` no schema (tipos não-inteiros ou zero são 422).
+- **Novo recurso — `lead_id` no `POST /api/v1/messages/reply`:** o payload agora aceita opcionalmente `lead_id`. Quando informado, o `MessageService` (que recebe `LeadRepository` já escopado por `user_id`) carrega a ficha e sincroniza o índice do lead antes de montar o bloco de contexto por retrieval. `lead_id` alheio → 404; `lead_id` inexistente → 404; tipo int `ge=1`, `extra="forbid"` no schema (tipos não-inteiros ou zero são 422).
 - **Parser tolerante de JSON (v0.3.3 — corrige "resposta em formato inválido" na 2ª mensagem):** `_parse_reply` antes exigia exatamente `{"raciocinio", "mensagem"}` com JSON limpo — o modelo Nemotron às vezes devolve texto ao redor, chaves alternativas ou estrutura aninhada e o 2º request do chat falhava. Agora o parser: (1) remove cercas de ```` ``` ````; (2) tenta `json.loads` no primeiro bloco `{...}`; (3) se falhar, acha o bloco `{...}` **balanceado por profundidade** (regex recursiva `(?R)` não existe no `re` do Python — `PatternError`); (4) extrai `raciocinio`/`mensagem` de chaves alternativas (`pensamento`, `thinking`, `resposta`, `texto`…); (5) fallback: maior string do objeto vira `mensagem`. Só se nada funcionar → 502 "formato inválido".
 - **Retry + fallback de prosa (v0.3.4 — corrige a causa raiz restante):** o diagnóstico em produção mostrou que o modelo às vezes ignora o formato e devolve **prosa pura sem nenhum `{`** (log `reply_format_retry`, `tem_json: false`) — nenhuma técnica de parsing resolve isso. Agora `reply()`: (1) tenta `_parse_reply`; (2) em falha, reenvia **uma vez** com `_FORMAT_REMINDER` acrescentado ao system prompt ("LEMBRETE: … responda SOMENTE com o objeto JSON…"); (3) se ainda assim falhar, `_prose_fallback` aceita a prosa como `mensagem` (com `raciocinio` vazio) **desde que não comece com `{`** — JSON truncado nunca vira fala pronta; vazio ou >4000 chars → 502. O guardrail de preço continua rodando em cima do resultado nos dois caminhos. Coberto por 3 testes novos (`test_broken_json_returns_502_even_after_retry`, `test_pure_prose_is_retried_with_format_reminder`, `test_pure_prose_after_retry_becomes_the_message`); `fake_chat` agora aceita lista de respostas (uma por chamada) e expõe `captured["calls"]`.
 - **Conftest não toca no Postgres externo (v0.3.4):** o lifespan do `TestClient` rodava `create_all` contra `DATABASE_URL` real (`localhost:5432`) — ~2,2s de setup por teste quando outro Postgres escuta na porta (suíte foi de 16s para 6min). Fixture autouse `_lifespan_uses_test_db` faz monkeypatch de `app.main.engine` para o SQLite de teste. Suíte volta a ~16s.
@@ -344,7 +346,7 @@ Padrão único em **todos** os endpoints — corpo `application/problem+json`:
 - **Frontend:** `settingsApi` em `client.ts` + `generateReply()` em `api/messages.ts`; histórico em `client.ts` (`loadConversation` / `saveMessage` / `clearConversation` — `StoredMessage` carrega `raciocinio` para o card voltar completo) + `listConversations`/`ConversationSummary` (painel Leads); `Sidebar` ganhou o item **Abordagem**; ao falhar a geração o texto volta para o campo (o histórico não fica com mensagem sem resposta).
 - **Frontend — ciclo de vida do histórico:** ao abrir `/abordagem?lead=<id>` a página carrega o histórico (`historyLoaded`) **antes** de criar a abertura automática — espera `lead && settingsLoaded && historyLoaded && entries.length === 0`, então nunca sobrescreve conversa salva; entradas recebidas ganham ids únicos de `nextId.current++` (sem `id: 0` duplicado nas keys) e falha de leitura é engolida (conversa começa do zero). O **envio** não salva mais nada na tela: o backend persiste no `reply`. A **abertura** (etapa 1) é salva via `saveMessage` (fire-and-forget) e o **"Nova conversa"** chama `DELETE /lead/{id}` antes de recriar a abertura — sem isso a conversa antiga voltaria no reload. Sem lead, nada é persistido.
 - **Frontend — switch Config/Leads (v0.3.6):** a coluna esquerda da `/abordagem` virou um switch de dois botões (`leftPanel: "config" | "leads"`, com `aria-pressed` — o antigo toggle "Mostrar/Ocultar config" saiu). No painel **Leads**, `GET /messages/conversations` recarrega **a cada abertura** do painel e renderiza a lista (`leadList`/`leadItem` com nome, meta instagram/empresa + produto + total de mensagens; o item ativo usa `leadItemActive` + `aria-current`). Clicar num item chama `openLead(id)` → `setLeadId(id)` + `router.replace('/abordagem?lead=<id>')`. O lead passou a viver no **estado `leadId`** (e não mais lido só na montagem): um efeito `[leadId]` reseta chat/histórico e recarrega ficha + conversa (tudo com flag `cancelled`, então trocas rápidas não misturam respostas). `clearLead` faz `setLeadId(null)` e limpa a URL.
-- **Testes:** `test_settings.py` (10) + `test_messages.py` (**49** = 16 originais + 8 do `TestLeadContext` + 3 do retry/fallback v0.3.4 + 15 do `TestConversationHistory` v0.3.5 + 7 do `TestConversationsList` v0.3.6) — `MessageService._chat` é monkeypatchado (nenhum teste depende de rede/chave) e cobre papéis do transcript, formato pt-BR do preço (`R$ 1.200,50`), o guardrail (preço errado, parcelamento 3x, valor sem preço configurado, violação no raciocínio, JSON inválido), o contexto de lead, o retry de formato, o histórico (persistência do `reply`, ordem, isolamento por usuário, 404 de lead alheio, idempotência do save, `DELETE` e falha de banco não derruba o `reply`) e a lista de conversas (lead sem histórico fora, ordenação por atividade, mensagens avulsas sem lead não contam, isolamento por usuário e apagar lead com histórico não quebra — FK sem CASCADE). Total backend: **233 testes passando** (~20s).
+- **Testes:** `test_settings.py` (10) + `test_messages.py` (**49** = 16 originais + 8 do `TestLeadContext` + 3 do retry/fallback v0.3.4 + 15 do `TestConversationHistory` v0.3.5 + 7 do `TestConversationsList` v0.3.6) — `MessageService._chat` é monkeypatchado (nenhum teste depende de rede/chave) e cobre papéis do transcript, formato pt-BR do preço (`R$ 1.200,50`), o guardrail (preço errado, parcelamento 3x, valor sem preço configurado, violação no raciocínio, JSON inválido), o contexto de lead, o retry de formato, o histórico (persistência do `reply`, ordem, isolamento por usuário, 404 de lead alheio, idempotência do save, `DELETE` e falha de banco não derruba o `reply`) e a lista de conversas (lead sem histórico fora, ordenação por atividade, mensagens avulsas sem lead não contam, isolamento por usuário e apagar lead com histórico não quebra — FK sem CASCADE). Total backend: **258 passando + 6 de integração** (~22s); RAG em §3.12.
 - **Watcher caveat:** rota nova `/abordagem` só aparece após `docker compose restart frontend` — o `next dev` dentro do container Windows→Docker não re-escaneia bind mounts novos. Adicione `WATCHPACK_POLLING=true` ao `frontend` service no `docker-compose.yml` para evitar o problema em desenvolvimentos futuros.
 
 ### 3.11 Normalização de enumeração de produto/dificuldade
@@ -358,6 +360,45 @@ Padrão único em **todos** os endpoints — corpo `application/problem+json`:
 Essa normalização evita o erro 422 `{"field":"produto","type":"enum","message":"valor não permitido"}` ao criar lead via `POST /api/v1/leads` e cobre cards excavados anteriormente que ainda guardam o valor antigo no estado da página.
 
 ---
+
+### 3.12 RAG sobre a base de leads (pgvector) — v0.4.0
+
+**Por quê:** o copiloto recebia sempre a ficha inteira do lead alvo e não tinha acesso a nenhum outro lead. Agora o contexto é **recuperado** de um índice: a ficha do alvo continua fixada (é obrigatória) e entram os **casos semelhantes** de outros leads (objeção já tratada, conversa parecida), que dão à IA exemplos reais da base.
+
+**Como funciona, em ordem:**
+
+1. **chunking** (`RagService._chunks_for_lead`): a ficha do lead é 1 chunk; o histórico é cortado em blocos de até 6 mensagens ou ~700 caracteres. Trecho pequeno = embedding mais específico; grande demais dilui o assunto.
+2. **indexação incremental** (`sync_lead` + `LeadChunkRepository.replace_lead_chunks`): cada chunk tem `content_hash` (sha256 do conteúdo com espaços normalizados) e o repository faz diff com o que já está no banco. Hash igual **não é regravado nem re-embeddado**; hash que sumiu é apagado; hash novo é inserido (embedding pode vir `NULL`).
+3. **quando o índice anda:** a cada reply o lead alvo é sincronizado **sempre**, mas de forma incremental — só o bloco de conversa que cresceu é re-embeddado (a ficha e os blocos antigos não voltam para o provedor). `backfill_missing()` indexa apenas leads que ainda não têm NENHUM chunk (uma query com `EXISTS` correlacionado), então base em dia custa uma query vazia. O `POST /rag/reindex` continua sendo o backfill manual da base inteira, para quando se quer forçar: ele relê cada lead, mas passa pelo mesmo diff, então só o que mudou é regravado (não é um apagar-e-reinserir).
+4. **retrieval híbrido** (`retrieve`): a fala atual do cliente roda em duas buscas independentes — **vetorial** (`embedding <=> CAST(:vec AS vector)`, similaridade de cosseno, candidatos via índice HNSW) e **lexical** (`to_tsvector('portuguese', content) @@ to_tsquery(...)`, stemming + `ts_rank`, índice GIN). As duas listas são fundidas por **RRF** (`1/(60 + posição)`): quem aparece nas duas sobe naturalmente, sem precisar calibrar escalas (cosseno ~0..1, ts_rank ~0..0.1).
+5. **contexto do prompt** (`build_context_block`): `## DADOS DO LEAD` com o chunk `ficha` buscado no índice pelo `lead_id` + `## CASOS SEMELHANTES DA BASE` com top-3 trechos de OUTROS leads (`exclude_lead_id`), seguido da instrução de não citar nome/empresa/dado deles.
+
+**Banco — tabela `lead_chunks`:** `user_id` (FK, toda query é filtrada por ele), `lead_id` (FK, nullable), `source` (`ficha` | `conversa`), `content`, `content_hash`, `embedding`, `criado_em`. Índices: **HNSW** (`vector_cosine_ops`) para a busca vetorial e **GIN** (`to_tsvector('portuguese', content)`) para a lexical — ambos criados no `lifespan` (`_ensure_rag_indexes`), com falha apenas logada (índice é otimização).
+
+**Portabilidade:** `Embedding` é um `TypeDecorator` — no Postgres com a extensão vira `vector(N)`; em SQLite (testes) ou Postgres sem pgvector vira `TEXT` com o vetor em JSON e o cosseno é calculado em Python. `CREATE EXTENSION vector` roda **antes** do `create_all` (a coluna só nasce `vector(N)` se o tipo existir no DDL); se falhar → log `pgvector_unavailable` e a API segue com busca lexical, sem derrubar nada.
+
+**Degradação:** sem `EMBEDDING_API_KEY` nada quebra — `modo: "lexical"` no endpoint e o chunk é gravado com `embedding = NULL` (continua achável pela busca lexical). O RAG nunca impede o copiloto de responder: exceção ao montar o bloco cai para `render_lead_block` (ficha direta).
+
+**Endpoints:** `POST /api/v1/rag/search` (`{query, k?, lead_id?}` → hits com `lead_id`, `nome`, `source`, `content`, `score`, `score_vetorial`, `score_lexical`) e `POST /api/v1/rag/reindex` (relê todos os leads, com o mesmo diff incremental). Ambos exigem auth, têm rate limit e são escopados por `user_id`.
+
+**Embeddings:** qualquer API compatível com `POST /embeddings` do OpenAI (`EMBEDDING_BASE_URL`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`), em lotes de 96. `EMBEDDING_DIMENSIONS` precisa bater com o `vector(N)` da coluna — trocar exige recriar a coluna e reindexar.
+
+**Testes:**
+
+- `backend/tests/test_rag.py` (**25**): endpoint, isolamento por usuário, híbrido + RRF, reindex idempotente, contexto do copiloto, fallback e custo de indexação (reply não reindexa a base; só o chunk novo é embedado). Roda em SQLite com embedder falso determinístico — nenhum teste usa rede.
+- `backend/tests/test_rag_postgres.py` (**6, integração**): caminho pgvector REAL — coluna `vector(N)`, `CREATE EXTENSION`, índices HNSW/GIN criados pelo startup, ordenação por cosseno com escopo por usuário/lead e FTS com stemming. Cria e derruba o banco descartável `syslink_rag_it`; os testes ainda forçam falha nos fallbacks para provar que o SQL do Postgres é o que rodou. Sem servidor acessível, o módulo é **skipado** e a suíte continua verde.
+
+```bash
+# Postgres descartável (perfil "test", porta 55433, dados em tmpfs)
+docker compose --profile test up -d db_test
+cd backend && python -m pytest -q tests/test_rag_postgres.py
+
+# Outro servidor/porta: aponte a URL (o banco de teste é criado e apagado pelo próprio teste)
+RAG_TEST_DATABASE_URL=postgresql+psycopg2://postgres:postgres@127.0.0.1:55433/postgres \
+  python -m pytest -q tests/test_rag_postgres.py
+```
+
+**Para ativar o modo híbrido em dev/produção:** preencher `EMBEDDING_API_KEY` no `.env`, rebuildar o backend (dependência `pgvector==0.3.6` no `requirements.txt`) e chamar `POST /api/v1/rag/reindex` uma vez — daí em diante a sincronização é incremental.
 
 ---
 
@@ -447,7 +488,7 @@ Router  →  Service  →  Repository  →  Database
 
 | Item | Valor |
 |------|-------|
-| Engine | PostgreSQL 16 (alpine) |
+| Engine | PostgreSQL 16 + pgvector (`pgvector/pgvector:pg16`) |
 | Container | `syslink_db` |
 | Volume | `pgdata` (persistente) |
 | Healthcheck | `pg_isready` a cada 5s |
@@ -471,6 +512,12 @@ Todas as chaves vivem no `.env` na raiz (nunca commitado).
 | `OPENROUTER_API_KEY` | Chave da OpenRouter para IA | backend |
 | `AI_MODEL` | Modelo de embeddings Nemotron | backend |
 | `AI_CHAT_MODEL` | Modelo de chat para classificação | backend |
+| `EMBEDDING_API_KEY` | Chave do provedor de embeddings (vazia = RAG em modo lexical) | backend |
+| `EMBEDDING_BASE_URL` | Base da API compatível com `POST /embeddings` (default `https://api.openai.com/v1`) | backend |
+| `EMBEDDING_MODEL` | Modelo de embedding (default `text-embedding-3-small`) | backend |
+| `EMBEDDING_DIMENSIONS` | Dimensão do vetor, precisa bater com a coluna `vector(N)` (default 1536) | backend |
+| `DB_TEST_PORT` | Porta do Postgres descartável dos testes de integração (default 55433) | docker-compose |
+| `RAG_TEST_DATABASE_URL` | URL do Postgres dos testes de integração do pgvector (lida **só** pelo pytest, o backend não usa) | pytest |
 | `APIFY_API_TOKEN` | Chave da Apify para scraping Instagram | backend |
 | `APIFY_ACTOR_ID` | Actor do Apify (default: instagram-search-scraper) | backend |
 | `TAVILY_API_KEY` | Chave da Tavily (busca Instagram em paralelo à Apify; vazia = só Apify) | backend |
@@ -493,13 +540,14 @@ Todas as chaves vivem no `.env` na raiz (nunca commitado).
 
 ## 8. Docker Compose
 
-Um único `docker-compose.yml` na raiz com três serviços:
+Um único `docker-compose.yml` na raiz com quatro serviços (o `db_test` só sobe com `--profile test`):
 
 | Serviço | Container | Porta | Dependência |
 |---------|-----------|-------|-------------|
 | `db` | syslink_db | 5432 | — |
 | `backend` | syslink_backend | 8000 | db (healthy) |
 | `frontend` | syslink_frontend | 3000 | backend |
+| `db_test` | syslink_db_test | 55433 | — (perfil `test`; dados em `tmpfs`, descartável) |
 
 - `db` tem healthcheck (`pg_isready`).
 - `backend` depende do `db` com `condition: service_healthy`.
@@ -531,6 +579,8 @@ Um único `docker-compose.yml` na raiz com três serviços:
 
 ## 11. Próximos Passos
 
+- [ ] Configurar `EMBEDDING_API_KEY` no `.env`, rebuildar o backend e rodar `POST /api/v1/rag/reindex` uma vez (ativa o modo híbrido; depois disso o índice acompanha sozinho).
+- [ ] Fase 2 do roadmap de IA: assistente conversacional com **tool use** consumindo `POST /api/v1/rag/search` (orquestração simples em Python, sem LangGraph/CrewAI).
 - [ ] Alembic para migrations (substituir `create_all` do lifespan).
 - [ ] Preencher `RESEND_API_KEY`/`RESEND_FROM` no `.env` e validar o envio real dos e-mails de confirmação/recuperação.
 - [ ] Configurar CI (GitHub Actions): lint Biome + pytest + cobertura.

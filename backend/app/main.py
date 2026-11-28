@@ -10,6 +10,7 @@ from app.database import Base, engine
 from app.error_handlers import register_error_handlers
 from app.logging_config import get_logger, setup_logging
 from app.middleware import RequestIDMiddleware, SecurityHeadersMiddleware
+from app.models.lead_chunk_model import set_vector_available
 from app.services.excavator_service import close_http_client
 
 logger = get_logger(__name__)
@@ -34,12 +35,75 @@ def _ensure_lead_user_column() -> None:
         )
 
 
+def _ensure_message_raciocinio_column() -> None:
+    """Migração leve do histórico: `messages.raciocinio` (guarda o raciocínio da IA).
+
+    Tabela criada numa versão anterior não ganha coluna nova pelo
+    `create_all` — sem este ALTER, uma base dev antiga quebraria a
+    leitura da conversa com `OperationalError`.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS raciocinio TEXT")
+        )
+
+
+def _enable_pgvector() -> None:
+    """`CREATE EXTENSION vector` — precisa rodar ANTES do `create_all`.
+
+    A coluna `lead_chunks.embedding` só vira `vector(N)` de verdade se a
+    extensão existir no momento do DDL. Se falhar (imagem sem pgvector,
+    usuário sem permissão), seguimos com a coluna TEXT e busca lexical:
+    derrubar a API por causa do RAG seria desproporcional.
+    """
+    if engine.dialect.name != "postgresql":
+        return  # SQLite (testes): vetor serializado em JSON + cosseno em Python
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        set_vector_available(True)
+        logger.info("pgvector_enabled")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("pgvector_unavailable", error=str(exc))
+
+
+def _ensure_rag_indexes() -> None:
+    """Índices do RAG: HNSW (cosseno) + GIN de full-text em português.
+
+    Sem eles a busca funciona, mas varre a tabela inteira (O(n)): o HNSW
+    dá busca aproximada em O(log n) e o GIN evita recalcular o tsvector.
+    """
+    statements = (
+        # HNSW: grafo de vizinhos aproximados sobre distância de cosseno.
+        "CREATE INDEX IF NOT EXISTS ix_lead_chunks_embedding_hnsw "
+        "ON lead_chunks USING hnsw (embedding vector_cosine_ops)",
+        # GIN sobre o tsvector: é o índice que o @@ da busca lexical usa.
+        "CREATE INDEX IF NOT EXISTS ix_lead_chunks_content_fts "
+        "ON lead_chunks USING gin (to_tsvector('portuguese', content))",
+    )
+    if engine.dialect.name != "postgresql":
+        return
+    for statement in statements:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(statement))
+        except Exception as exc:  # noqa: BLE001 — índice é otimização
+            logger.warning("rag_index_failed", sql=statement[:60], error=str(exc))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Cria tabelas no startup (substituir por Alembic em produção)."""
     try:
+        # Extensão antes do DDL: define se a coluna de embedding nasce
+        # como `vector(N)` (Postgres) ou TEXT/JSON (demais casos).
+        _enable_pgvector()
         Base.metadata.create_all(bind=engine)
         _ensure_lead_user_column()
+        _ensure_message_raciocinio_column()
+        _ensure_rag_indexes()
     except Exception as exc:
         # Em testes o banco é SQLite override; em produção a causa fica no
         # log (engolir em silêncio esconderia o banco fora do ar).
@@ -52,7 +116,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="SysLink API",
     version="0.1.0",
-    description="API do SysLink — gestão de leads e funil de vendas.",
+    description="API do SysLink. Gestão de leads e funil de vendas.",
     lifespan=lifespan,
     # Swagger/OpenAPI publicam o contrato inteiro da API: só em dev.
     docs_url="/docs" if settings.docs_enabled else None,
@@ -92,7 +156,13 @@ async def health_check():
 from app.routes.auth import router as auth_router  # noqa: E402
 from app.routes.leads import router as leads_router  # noqa: E402
 from app.routes.excavator import router as excavator_router  # noqa: E402
+from app.routes.settings import router as settings_router  # noqa: E402
+from app.routes.messages import router as messages_router  # noqa: E402
+from app.routes.rag import router as rag_router  # noqa: E402
 
 app.include_router(auth_router)
 app.include_router(leads_router)
 app.include_router(excavator_router)
+app.include_router(settings_router)
+app.include_router(messages_router)
+app.include_router(rag_router)

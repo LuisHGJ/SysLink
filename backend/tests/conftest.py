@@ -81,6 +81,19 @@ def _end() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _lifespan_uses_test_db(monkeypatch):
+    """Lifespan do app roda create_all no SQLite de teste, nunca no Postgres real.
+
+    Sem isto, TODO TestClient tenta abrir conexão com DATABASE_URL
+    (localhost:5432) no startup — lento (segundos por teste) e dependente
+    de existir (ou não) um Postgres ouvindo na máquina.
+    """
+    import app.main as main
+
+    monkeypatch.setattr(main, "engine", engine)
+
+
+@pytest.fixture(autouse=True)
 def _relaxed_rate_limits(monkeypatch):
     """Suíte: relaxa os rate limits e zera o limiter entre testes.
 
