@@ -31,8 +31,6 @@ O objetivo é **aprender na prática** as partes chatas e importantes de um proj
 
 ## 📸 Telas
 
-> **Prints a inserir** — espaço reservado para as imagens em `docs/screenshots/`.
-
 | Login / Cadastro | Leads |
 | :---: | :---: |
 | ![Login](docs/screenshots/login.png) | ![Leads](docs/screenshots/leads.png) |
@@ -56,7 +54,7 @@ O SysLink é uma ferramenta para quem vende serviços pela internet (páginas de
 3. **Gerar o site** — o Gerador monta a página de link na bio em tempo real (prévia ao vivo) e exporta o `index.html` pronto para publicar.
 4. **Conduzir a conversa** — o copiloto de Abordagem recebe a mensagem do cliente e devolve a sugestão de resposta do vendedor, com raciocínio curto, sempre dentro do preço e do script configurados.
 
-A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fazem parte do trabalho: escavar, classificar, sugerir abordagem, gerar o site e até publicá-lo — com RAG sobre o histórico de conversas e sobre o material de vendas. Hoje o caminho percorrido é metade disso; o resto está no roadmap.
+A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fazem parte do trabalho: escavar, classificar, sugerir abordagem, gerar o site e até publicá-lo — com RAG sobre o histórico de conversas e sobre o material de vendas. O RAG sobre a base de leads já está no ar (pgvector, busca híbrida); o resto está no roadmap.
 
 ---
 
@@ -74,6 +72,12 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **E-mails transacionais** (Resend) — confirmação de conta e recuperação de senha, com modo dev que loga o link quando não há chave configurada.
 - [x] **Tema escuro (padrão) e claro** com alternância na sidebar e sem flash de hidratação.
 
+### RAG (busca avançada sobre a base de leads)
+
+- [x] **RAG completo com pgvector** — o copiloto agora recupera contexto de um índice vetorial em vez de injetar tudo fixo. Busca **híbrida** (vetorial por similaridade de cosseno + lexical em português com stemming) fundida por **RRF** (Reciprocal Rank Fusion) para combinar os dois sinais. Chunks com `content_hash` para indexação incremental (evita re-embedar o que não mudou). Endpoints: `POST /api/v1/rag/search` e `POST /api/v1/rag/reindex`.
+- [x] **Indexação incremental** — a cada reply do copiloto, o lead alvo é sincronizado de forma incremental (só o chunk de conversa que cresceu é re-embeddado). A base inteira é indexada uma vez via `POST /rag/reindex`; daí em diante o índice acompanha sozinho. Fallback determinístico: sem chave de embedding, a busca degrada para modo lexical sem quebrar.
+- [x] **Contexto por retrieval** — o bloco do prompt do copiloto é montado por busca: a ficha do lead alvo vem fixada (chunk `ficha` buscado pelo `lead_id`) e entram os **3 casos semelhantes** de outros leads (objeção já tratada, conversa parecida), que dão à IA exemplos reais da base sem vazamento de dados.
+
 ### Engenharia
 
 - [x] **Arquitetura em camadas** — `routes → services → repositories`, sem SQL nem regra de negócio na camada HTTP.
@@ -81,7 +85,7 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **Erros padronizados RFC 7807** (`application/problem+json`) em **todos** os endpoints, com `request_id` no corpo para correlacionar com o log. Stack trace nunca vai para o cliente.
 - [x] **Logging estruturado** — `structlog` em JSON, `RequestIDMiddleware` propagando `x-request-id`, redação de PII (senha, token, e-mail → `[REDACTED_*]`).
 - [x] **Validação rígida** — schema Pydantic em todo endpoint (`extra="forbid"`), normalização de enums que vêm da IA, parser de JSON tolerante a retries e fallback de prosa.
-- [x] **TDD** — **233 testes** no backend (pytest), cobrindo auth, rate limit, cota, escavador, settings, mensagens e guardrails. Os testes não dependem de rede nem de chave de API.
+- [x] **TDD** — **289 testes** no backend (pytest: 283 na suíte padrão + 6 de integração do pgvector), cobrindo auth, rate limit, cota, escavador, settings, mensagens, guardrails e RAG. Os testes não dependem de rede nem de chave de API (exceto os de integração do pgvector, que usam um banco descartável).
 - [x] **Tipos gerados do OpenAPI** no frontend (`openapi-typescript`), lint/format com Biome.
 - [x] **Docker Compose** com três serviços (`db`, `backend`, `frontend`), healthcheck no Postgres e volumes de dev com hot reload.
 - [x] **Isolamento por usuário em toda query** — lead ou conversa de outro usuário devolve 404, sem vazar existência.
@@ -94,7 +98,6 @@ Nada abaixo está pronto; boa parte é intencional (é o que torna o projeto int
 
 - [ ] **Filas / processamento assíncrono** — escavação, classificação e envio de e-mail rodam síncronos dentro da request. Falta uma fila de verdade (Redis + worker) para não amarrar o event loop nem o timeout do usuário.
 - [ ] **Mensageria e notificações** — existe histórico de conversa, mas não existe notificação, webhook nem evento publicado para outros sistemas consumirem.
-- [ ] **RAG de verdade** — hoje o "RAG" é um markdown inteiro lido no prompt e dado estruturado injetado (deliberadamente simples, sem embeddings nem retrieval). Falta base vetorial (pgvector) e busca semântica sobre histórico e material de vendas.
 - [ ] **Agentes de IA / LangChain** — a orquestração é chamada direta à API da OpenRouter. Falta introduzir LangChain/LangGraph com agentes que executem passos (escavar → classificar → sugerir → gerar site) com ferramentas e estado.
 - [ ] **Publicação dos sites** — o Gerador baixa um `index.html`; não há deploy, domínio nem hospedagem automatizada do site gerado.
 - [ ] **Migrações de banco** — o Alembic está no `requirements` mas não está ligado; hoje o schema nasce do `create_all` + dois `ALTER TABLE` defensivos no lifespan.
@@ -112,13 +115,12 @@ Ordem provável, sem promessa de prazo (nas horas vagas, lembra?):
 | # | O que | Por quê |
 |---|-------|---------|
 | 1 | **Alembic ligado** (substituir `create_all`) | Sem isso qualquer mudança de schema em base existente quebra na mão |
-| 2 | **CI no GitHub Actions** (Biome + pytest + build) | Proteger os 233 testes que já existem |
+| 2 | **CI no GitHub Actions** (Biome + pytest + build) | Proteger os 289 testes que já existem |
 | 3 | **Fila para escavação e e-mails** (Redis + worker) | Tirar trabalho lento de dentro da request |
-| 4 | **pgvector + retrieval** | RAG de verdade sobre histórico e script de vendas |
-| 5 | **LangChain / LangGraph** com agentes e ferramentas | Escapar do "chama a API e reza" e virar orquestração com estado |
-| 6 | **Gerar e publicar o site automaticamente** | Fechar o ciclo: lead → proposta → link no ar |
-| 7 | **Sentry + painel de métricas de IA** (custo, latência, taxa de falha de formato) | LLMOps: enxergar o que a IA faz antes de confiar nela |
-| 8 | **LGPD** (esquecimento, retenção, termos) | Obrigatório antes de qualquer coisa parecida com produção |
+| 4 | **LangChain / LangGraph** com agentes e ferramentas | Escapar do "chama a API e reza" e virar orquestração com estado |
+| 5 | **Gerar e publicar o site automaticamente** | Fechar o ciclo: lead → proposta → link no ar |
+| 6 | **Sentry + painel de métricas de IA** (custo, latência, taxa de falha de formato) | LLMOps: enxergar o que a IA faz antes de confiar nela |
+| 7 | **LGPD** (esquecimento, retenção, termos) | Obrigatório antes de qualquer coisa parecida com produção |
 
 ---
 
@@ -146,11 +148,17 @@ docker compose up -d --build
 
 Sem chaves de API o sistema sobe mesmo assim: a busca usa só a fonte configurada, a classificação/IA cai com 502 amigável e os e-mails são logados no console no modo dev (com o link de confirmação, para você conseguir avançar).
 
+Para o RAG em modo híbrido, preencha `EMBEDDING_*` com qualquer API compatível com `POST /embeddings` e chame `POST /api/v1/rag/reindex` uma vez. `EMBEDDING_DIMENSIONS` precisa bater com a coluna `vector(N)` do banco; trocar exige recriar a coluna e reindexar.
+
 ### Testes
 
 ```bash
 cd backend
-pytest            # 233 testes, ~20s, sem rede e sem chaves
+pytest            # 289 testes, ~45s, sem rede e sem chaves
+
+# Integração do pgvector: sobe um Postgres descartável (porta 55433, tmpfs)
+docker compose --profile test up -d db_test
+pytest tests/test_rag_postgres.py
 ```
 
 ### Frontend
@@ -171,7 +179,7 @@ npm run api:sync  # regera src/api/generated.ts a partir do OpenAPI
 |--------|-----------|
 | Frontend | **Next.js 15** (App Router) + **TypeScript** + React 19 |
 | Backend | **FastAPI** (Python 3.12) em camadas `routes → services → repositories` |
-| Banco | **PostgreSQL 16** |
+| Banco | **PostgreSQL 16 + pgvector** (busca vetorial do RAG) |
 | Orquestração | **Docker Compose** (db + backend + frontend) |
 | IA | **OpenRouter** — Nemotron (chat, classificação e embeddings) |
 | Scraping | **Apify** (`instagram-search-scraper`) |
@@ -179,10 +187,10 @@ npm run api:sync  # regera src/api/generated.ts a partir do OpenAPI
 | E-mails | **Resend** |
 | Auth | JWT (python-jose) + bcrypt (passlib) + verificação de e-mail |
 | Logs / Erros | structlog (JSON) + `request_id` + RFC 7807 problem+json |
-| Testes | **pytest** (TDD, 233 testes) |
+| Testes | **pytest** (TDD, 289 testes, 6 de integração com pgvector) |
 | Lint / Format | **Biome** (frontend) |
 
-**Planejado, ainda não usado:** LangChain / LangGraph (agentes), pgvector (RAG), Redis (filas), Alembic (migrações), Sentry (observabilidade).
+**Planejado, ainda não usado:** LangChain / LangGraph (agentes), Redis (filas), Alembic (migrações), Sentry (observabilidade).
 
 ---
 
@@ -197,14 +205,14 @@ SysLink/
 ├── backend/
 │   └── app/
 │       ├── routes/          # só HTTP: validação e chamada de service
-│       ├── services/        # regra de negócio (escavador, cota, copiloto, auth…)
+│       ├── services/        # regra de negócio (escavador, cota, copiloto, auth, RAG…)
 │       ├── repositories/    # queries SQLAlchemy — sempre filtradas por user_id
-│       ├── models/          # users, leads, daily_quotas, user_settings, messages
+│       ├── models/          # users, leads, daily_quotas, user_settings, messages, lead_chunks
 │       ├── schemas/         # schemas Pydantic de request/response
 │       ├── dependencies/    # autenticação e rate limit
 │       ├── exceptions/      # erros de negócio (quota, rate limit, conflito…)
 │       └── prompts/         # contexto de vendas do copiloto
-│   └── tests/               # 233 testes pytest
+│   └── tests/               # 289 testes pytest (6 de integração pgvector)
 │
 └── frontend/
     └── src/
