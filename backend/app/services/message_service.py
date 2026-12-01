@@ -18,26 +18,25 @@ Três camadas de contexto, cada uma com a técnica certa:
 
 Arquitetura: Router → Service → Repository (sem SQL na rota).
 """
+import hashlib
 import json
 import re
 from functools import lru_cache
 from pathlib import Path
 
-import httpx
-
 from app.config import settings
 from app.exceptions import BusinessLogicError, ExternalServiceError, NotFoundError
 from app.logging_config import get_logger
+from app.repositories.ai_call_repository import AiCallRepository
 from app.repositories.lead_repository import LeadRepository
 from app.repositories.message_repository import MessageRepository
 from app.repositories.settings_repository import SettingsRepository
 from app.schemas.message_schema import ReplyRequest, ReplyResponse
-from app.services.excavator_service import get_http_client
+from app.services.llm_client import LLMClient, LLMError
 from app.services.rag_service import RagService, ficha_text
 
 logger = get_logger(__name__)
 
-OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # Geração de uma mensagem + raciocínio é curta; 60s cobre modelo lento.
 REPLY_TIMEOUT_SECONDS = 60
 
@@ -58,6 +57,16 @@ _PRICE_PATTERNS = (
 def _load_context() -> str:
     """Contexto de vendas completo em memória (arquivo versionado no repo)."""
     return _PROMPT_PATH.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def prompt_version() -> str:
+    """Hash curto do script de vendas — a versão do prompt em uso.
+
+    Gravado em cada chamada (`ai_calls.prompt_version`): é o que liga uma
+    queda de qualidade na tela de Qualidade a "eu mexi no abordagem.md".
+    """
+    return hashlib.sha256(_load_context().encode("utf-8")).hexdigest()[:12]
 
 
 def _format_price(value) -> str:
@@ -273,6 +282,24 @@ class MessageService:
         # RAG monta o bloco do lead; None desliga o retrieval (testes
         # antigos e qualquer chamada que queira só a ficha).
         self.rag = rag
+        # Telemetria de IA: qualquer repository escopado serve de fonte do
+        # `db`/`user_id` (o settings_repo sempre existe na rota real).
+        self.ai_calls = self._ai_call_repo()
+        # Última chamada de IA gravada — o `reply` marca nela o status
+        # (`format_retry`, `guardrail_blocked`, `prose_fallback`).
+        self.last_call_id: int | None = None
+        self._lead_id: int | None = None
+
+    def _ai_call_repo(self) -> AiCallRepository | None:
+        base = self.message_repo or self.settings_repo
+        if base is None:  # pragma: no cover — rota sempre passa repository
+            return None
+        return AiCallRepository(base.db, base.user_id)
+
+    def _mark(self, *, status: str | None = None, guardrail: str | None = None) -> None:
+        """Atualiza o status da última chamada (nunca levanta exceção)."""
+        if self.ai_calls is not None:
+            self.ai_calls.mark(self.last_call_id, status=status, guardrail=guardrail)
 
     async def reply(self, data: ReplyRequest) -> ReplyResponse:
         """Gera a próxima mensagem do vendedor para a fala atual do cliente."""
@@ -281,6 +308,10 @@ class MessageService:
             raise BusinessLogicError(
                 "A última mensagem deve ser a do cliente (cole o que ele disse)."
             )
+
+        # Contexto da telemetria desta geração (resetado a cada reply).
+        self._lead_id = data.lead_id
+        self.last_call_id = None
 
         # Ficha do lead (contexto da conversa) — só lead do usuário atual.
         lead = None
@@ -328,6 +359,7 @@ class MessageService:
             # O modelo às vezes ignora o formato e devolve prosa pura
             # (principalmente a partir da 2ª mensagem). Reenvia UMA vez
             # com lembrete explícito de formato antes de desistir.
+            self._mark(status="format_retry")
             logger.warning(
                 "reply_format_retry",
                 tem_json=content.strip().startswith("{"),
@@ -338,6 +370,7 @@ class MessageService:
                 raciocinio, mensagem = _parse_reply(content)
             except ExternalServiceError:
                 raciocinio, mensagem = _prose_fallback(content)
+                self._mark(status="prose_fallback")
 
         # Guardrail nos DOIS campos: nem a mensagem e nem o raciocínio podem
         # sugerir valor fora do configurado (desconto "só na conversa" also vira erro).
@@ -351,6 +384,7 @@ class MessageService:
                     preco_configurado=preco,
                     citados=extract_prices(texto),
                 )
+                self._mark(status="guardrail_blocked", guardrail="price_violation")
                 raise
 
         # Histórico: grava a fala do cliente + a sugestão gerada num ÚNICO
@@ -371,6 +405,9 @@ class MessageService:
                             "texto": mensagem,
                             "raciocinio": raciocinio,
                             "lead_id": data.lead_id,
+                            # Liga a sugestão salva à chamada de IA: é o que
+                            # mantém o 👍/👎 coerente ao reabrir a conversa.
+                            "call_id": self.last_call_id,
                         },
                     ]
                 )
@@ -382,52 +419,34 @@ class MessageService:
             mensagens=len(data.mensagens),
             preco_configurado=preco is not None,
         )
-        return ReplyResponse(raciocinio=raciocinio, mensagem=mensagem)
+        return ReplyResponse(
+            raciocinio=raciocinio, mensagem=mensagem, call_id=self.last_call_id
+        )
 
     async def _chat(self, system: str, messages: list[dict]) -> str:
-        """Chama a OpenRouter e devolve o content bruto (isolado p/ teste)."""
-        if not settings.openrouter_api_key:
-            raise ExternalServiceError(
-                "OPENROUTER_API_KEY não configurada no .env"
-            )
-        try:
-            res = await get_http_client().post(
-                f"{OPENROUTER_BASE}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {settings.openrouter_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": settings.ai_chat_model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        *messages,
-                    ],
-                    "temperature": 0.4,
-                    "max_tokens": 1200,
-                    "reasoning": {"enabled": False},
-                },
-                timeout=REPLY_TIMEOUT_SECONDS,
-            )
-        except httpx.TimeoutException:
-            logger.warning("reply_openrouter_timeout")
-            raise ExternalServiceError(
-                "O serviço de IA demorou para responder. Tente novamente."
-            ) from None
-        except httpx.HTTPError as exc:
-            logger.warning("reply_openrouter_network_failed", error=str(exc))
-            raise ExternalServiceError(
-                "Não foi possível conectar ao serviço de IA. "
-                "Tente novamente."
-            ) from None
+        """Chama a IA (medida e registrada) e devolve o content bruto.
 
-        if res.status_code != 200:
-            logger.warning(
-                "reply_openrouter_failed",
-                status=res.status_code,
-                body=res.text[:300],
+        Isolado como método porque é o seam dos testes (o `fake_chat` da
+        suíte substitui exatamente este ponto) e porque é onde a chamada
+        ganha medição: latência, tokens, custo e `prompt_version`.
+        """
+        try:
+            result = await LLMClient(self.ai_calls).chat(
+                feature="copiloto",
+                messages=[
+                    {"role": "system", "content": system},
+                    *messages,
+                ],
+                model=settings.ai_chat_model,
+                temperature=0.4,
+                max_tokens=1200,
+                timeout=REPLY_TIMEOUT_SECONDS,
+                extra_payload={"reasoning": {"enabled": False}},
+                prompt_version=prompt_version(),
+                lead_id=self._lead_id,
             )
-            raise ExternalServiceError(
-                "Não foi possível gerar a resposta agora. Tente novamente."
-            )
-        return res.json()["choices"][0]["message"]["content"] or ""
+        except LLMError as exc:
+            # A camada de IA já devolveu mensagem segura em PT-BR.
+            raise ExternalServiceError(exc.safe_message) from None
+        self.last_call_id = result.call_id
+        return result.content

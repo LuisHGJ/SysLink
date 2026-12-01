@@ -1,6 +1,8 @@
 # Contexto_IA.md — Documentação Técnica do Projeto SysLink
 
 > Arquivo de contexto para IA — atualizar a cada mudança significativa na base do projeto.
+> Atualização 2026-12-01 (v0.6.0 — **LLMOps fases 2–4 concluídas**: aba Custos + teto diário (429), `ai_feedback` + aba Qualidade + promptfoo no CI, `security_events` + aba Guardrails, alertas por limiar e observabilidade opcional (Sentry/OpenTelemetry → Langfuse). Ver §13.6 a §13.11)
+>
 > Última atualização: 2026-11-24 (v0.4.0 — Fase 1 do roadmap de IA: RAG sobre a base de leads com **pgvector**. Tabela `lead_chunks` (ficha + blocos de conversa) com embedding, busca **híbrida** (vetorial `<=>` + lexical FTS em português) fundida por **RRF**, endpoints `POST /api/v1/rag/search` e `/rag/reindex`, e o bloco do copiloto montado por retrieval (ficha fixada + casos semelhantes). O índice acompanha a conversa: cada reply sincroniza o lead alvo de forma incremental (só o chunk novo é embedado). Banco: imagem `pgvector/pgvector:pg16`. **283 testes + 6 de integração do pgvector** — ver §3.12)
 
 ---
@@ -636,3 +638,158 @@ Um único `docker-compose.yml` na raiz com quatro serviços (o `db_test` só sob
 - Rate limit em memória (por processo) e cota diária por usuário — sem Redis, não vale entre réplicas.
 - CSP usa `'unsafe-inline'` em script por causa do script inline de tema do Next. `frame-src` não governa o iframe `srcdoc` do gerador, mas o conteúdo herda a CSP do pai — por isso `style-src` libera `fonts.googleapis.com`.
 - O limite de 413 usa o `Content-Length` **declarado**; requisição em chunked sem esse header não é medida (num deploy real, o proxy deve impor o limite de corpo).
+
+---
+
+## 13. LLMOps — telemetria de IA (fases 0–4)
+
+Base do painel `/llmops` (as telas e endpoints vêm nas fases seguintes). O princípio: **a fonte da verdade é local**, porque custo de IA no SysLink é *por usuário* — nenhuma ferramenta externa sabe a que conta a chamada pertence nem consegue bloquear orçamento antes da chamada.
+
+### 13.1 Cliente único (`backend/app/services/llm_client.py`)
+
+Todo `chat/completions` e `/embeddings` passa por `LLMClient`, que mede e grava:
+- **latência** (perf_counter), **tokens** (lê `usage.prompt_tokens`/`completion_tokens` — antes a OpenRouter devolvia isso e o código descartava), **custo** (calculado por `llm_pricing`, **nunca** copiado do provedor);
+- levanta `LLMError` com `safe_message` em PT-BR; cada camada traduz na exceção que já conhece (`ExternalServiceError` no copiloto, `EmbeddingUnavailable` no RAG) — os textos de erro do usuário não mudaram;
+- o client HTTP compartilhado continua em `excavator_service.get_http_client` e é importado de forma **preguiçosa** (importar no topo criaria ciclo);
+- **telemetria nunca derruba nada**: falha ao gravar vira `warning` e a resposta segue (`_record` + `AiCallRepository.create`).
+
+A instrumentação vive **dentro dos métodos que os testes já substituem** (`MessageService._chat`, `ExcavatorService._classify_chunk`, `EmbeddingService._embed`): o seam de teste continua sendo o seam de medição, e nada de rede entra na suíte.
+
+### 13.2 Tabelas
+
+| Tabela | Conteúdo | Notas |
+|--------|----------|-------|
+| `ai_calls` | 1 linha por chamada: `feature` (`copiloto`/`classificacao`/`embedding`), `provider`, `model`, `prompt_version` (hash do `abordagem.md`), `status`, `http_status`, `latency_ms`, `tokens_in/out`, `cost_usd`, `guardrail`, `lead_id`, `batch_id`, `request_id`, `user_id`, `prompt_preview`/`response_preview` | append-only; `cost_usd` é `numeric(16,8)` (6 casas zeravam custo de embedding) |
+| `llm_prices` | `usd_per_1m_in/out` por modelo | semeada no startup (`seed_default_prices`, idempotente) |
+| `ai_feedback` | 👍/👎 por `ai_call_id`: `rating` (`up`/`down`), `prompt_version` e `lead_id` copiados da chamada, `reason` opcional | unique `(user_id, ai_call_id)` — o segundo clique **troca** o voto |
+| `external_costs` | 1 linha por consumo cobrado: `provider` (`apify`/`tavily`), `units` + `unit_kind` (`result`/`credit`), `cost_usd`, `batch_id`, `request_id`, `user_id` | separada de `ai_calls`: ferramenta não tem token e contaminaria latência/feature do painel |
+| `security_events` | 1 linha por vez que uma defesa atuou: `kind`, `route`, `request_id`, `ip_hash`, `detail`, `user_id` nullable | IP cru nunca é gravado (só hash com sal); ver §13.9 |
+
+`status` conta a história da chamada: `ok` → `format_retry` (1ª resposta fora do JSON) → `guardrail_blocked` (preço divergente) → `prose_fallback`. Sem esses estados a taxa de bloqueio do painel ficaria sempre zero. O `reply` marca o status via `MessageService._mark` (usa `last_call_id`).
+
+### 13.3 PII e request_id
+
+- `LLMOPS_STORE_PROMPTS=false` por padrão (guardar prompt é dobrar a PII no banco). Quando ligado, o trecho é truncado (`LLMOPS_PREVIEW_CHARS`) e passa por `redact_text` (o mesmo redactor do log).
+- `RequestIDMiddleware` agora faz `bind_contextvars(request_id=...)` e `clear_contextvars()` no `finally`: **toda** linha de log da request carrega o id, e `ai_calls.request_id` bate com o header `x-request-id` e com o `instance` do problem+json.
+
+### 13.4 Configuração
+
+| Variável | Default | Uso |
+|----------|---------|-----|
+| `LLMOPS_STORE_PROMPTS` | `false` | gravar preview de prompt/resposta |
+| `LLMOPS_PREVIEW_CHARS` | `2000` | tamanho do trecho guardado |
+| `LLMOPS_DAILY_BUDGET_USD` | `0` (desligado) | teto diário de gasto por usuário (LLM + Apify + Tavily); passou → **429** antes da chamada |
+
+As três estão no `docker-compose.yml` do backend: `restart` **não** re-interpola o `.env` — mudou valor, **recrie** o container (`docker compose up -d backend`).
+
+### 13.5 Testes
+
+`backend/tests/test_llmops.py` (**21**): preço/custo por 1M de tokens, modelo desconhecido sem preço, `usage` ausente ou em variantes (`input_tokens`), preview redigido/truncado/desligado, e integração trocando **só** `LLMClient._http` — custo/tokens/`request_id`/`prompt_version` gravados, 502 sem chave e em erro HTTP registrados, retry de formato marcando a 1ª chamada, guardrail marcando `price_violation`, `batch_id` da classificação e tokens do embedding. **`usage` ausente em embedding grava 0** — nunca se estima token por contagem de palavras. **303 testes** na suíte padrão (283 + 20) + 6 de integração do pgvector.
+
+### 13.6 API e tela (fase 1)
+
+**Endpoints** (`backend/app/routes/llmops.py`, leitura pura, `rate_limit_user`, escopados por `user_id`):
+
+| Método | Rota | Devolve |
+|--------|------|---------|
+| `GET` | `/api/v1/llmops/overview?range=24h\|7d\|30d` | chamadas, erros, taxa de erro, p50/p95, tokens, custo, bloqueios de guardrail, retries de formato + breakdowns por feature e por modelo |
+| `GET` | `/api/v1/llmops/timeseries?range=…&bucket=hour\|day` | série com os **buckets vazios zerados** (gráfico com eixo contínuo) |
+| `GET` | `/api/v1/llmops/calls?range=…&feature=&status=&page=&page_size=` | página de chamadas (mais recentes primeiro), com `request_id`/`prompt_version`/previews |
+
+`range` inválido → **422** (é `Literal`). `page_size` tem teto de 200.
+
+**Agregação em Python, não em SQL** (`LlmopsService`): a suíte roda em SQLite, onde `percentile_cont` e `date_trunc` não existem; a alternativa seria dois caminhos de query, um deles nunca testado. `rows_between` lê apenas as 10 colunas de agregação. Percentil por interpolação linear sobre a amostra ordenada. Trocar por SQL quando o volume justificar está anotado no próprio módulo.
+
+**Status que não é erro:** `error`/`timeout` contam na taxa de erro; `format_retry` e `prose_fallback` têm contador próprio — a resposta saiu, só custou uma chamada a mais.
+
+**Tela** (`frontend/src/app/(app)/llmops/`, item novo `LLMOps` na Sidebar com ícone `Activity`):
+- **Visão geral** — 6 cartões (chamadas, custo, p95 com p50 no hint, taxa de erro, bloqueios, retries), dois gráficos de barras (chamadas e custo por bucket) e as mini-tabelas por feature/modelo + os últimos 5 erros;
+- **Requisições** — filtros de feature/status, tabela paginada e um painel de detalhe (status, latência, tokens, custo, HTTP, `prompt_version`, lead, `request_id` copiável e os previews quando ligados). Fecha com `Esc` ou no ✕;
+- **sem lib de gráfico**: 25–31 barras são flexbox + `height` — `recharts` custaria ~500 kB no bundle por dois gráficos;
+- custo de modelo `:free` aparece como US$ 0,00 **com o hint "modelo :free"** (o número é verdadeiro, não um bug);
+- `created_at` é naive UTC → o front anexa `Z` antes de formatar em pt-BR.
+
+`src/api/llmops.ts` reusa o `request` de `client.ts` (exportado para isso): mesmo Bearer, mesma conversão de problem+json e mesmo redirect em 401.
+
+**Testes:** `backend/tests/test_llmops_api.py` (**15**) — 401, período vazio com zeros, resumo (custo/erro/p95/breakdown), janela de tempo, isolamento entre usuários, 422 de `range`/`page_size`, buckets vazios, agrupamento por hora e por dia, ordenação/paginação/filtros de `/calls`.
+
+### 13.7 Custos e teto diário (fase 2)
+
+**Gasto de ferramenta não-LLM** (`external_costs` + `services/tool_pricing.py`): a Apify cobra por **resultado** entregue (`APIFY_USD_PER_RESULT` ≈ US$ 2,70/1.000) e o Tavily por **busca** (1 crédito, US$ 0,008). `ExcavatorService._record_source_cost` grava o consumo de cada fonte que respondeu, dentro de `_search_profiles` (o mesmo ponto onde o resultado bruto existe), com `batch_id` da escavação — o mesmo lote das chamadas de classificação em `ai_calls`. Fonte que falhou **não** grava nada: sem unidade conhecida, gravar 1 crédito seria inventar número. Sem `cost_recorder` (testes/uso avulso) a busca segue igual.
+
+**Custo total** (`GET /api/v1/llmops/costs?range=…`): soma `ai_calls.cost_usd` + `external_costs.cost_usd` do período, com `linhas` por (provedor, modelo) para LLM e por (provedor, unidade) para ferramenta — `unidades` é token, resultado ou crédito, sempre identificado. É a mesma moeda na tela, o que resolve a pergunta "quanto o produto custou hoje". As duas leituras passam por **um único** `CostRepository` (grava `external_costs`, lista as linhas de ferramenta e soma LLM + ferramentas), usado também pelo `BudgetService` — sem dois repositories com o mesmo filtro por `user_id`.
+
+**Teto diário** (`LLMOPS_DAILY_BUDGET_USD`, `services/budget_service.py` + `repositories/cost_repository.py`):
+- janela de **calendário BRT**, a mesma da cota de perfis (`QuotaService.BRT`) — o usuário não tem dois "dias" diferentes;
+- `LLMClient._budget_guard()` roda **antes** de cada `chat`/`embed`: gasto do dia (LLM + ferramentas) ≥ teto → `BudgetExceededError` (herda `RateLimitError` → **429** com `Retry-After` até a meia-noite);
+- a tentativa barrada é registrada em `ai_calls` com `error_code="budget_exceeded"` e custo 0, para o painel mostrar quantas chamadas o teto impediu;
+- `0` desliga; sem `user_id` (job de sistema) não há cobrança a checar;
+- falha de leitura do gasto devolve 0 e loga — telemetria indisponível não pode virar indisponibilidade de IA.
+
+**Tela:** aba **Custos** com gasto de hoje/teto (cartão fica em alerta quando zera), restante e hora de renovação, total do período dividido em LLM × ferramentas, barra do teto (CSS puro) e a tabela "de onde vem o gasto" com eventos, unidades e custo por provedor. Sem teto configurado, a aba diz qual variável ligar em vez de mostrar barra vazia.
+
+**Testes:** `backend/tests/test_llmops_costs.py` (**13**) — Apify cobra por resultado e Tavily por busca, fonte que falhou não grava, busca sem recorder segue, soma LLM + ferramentas, janela de tempo, isolamento por usuário, snapshot do teto, 429 antes de gastar (com `Retry-After` e linha `budget_exceeded`), ferramenta contando no teto, gasto de ontem e de outro usuário não contando, teto desligado não bloqueando. Total do backend ao fim da fase 2: **332 testes** + 6 de integração do pgvector.
+
+### 13.8 Qualidade e avaliação (fase 3)
+
+**Feedback humano** (`ai_feedback`): 👍/👎 na sugestão do copiloto. Cada voto aponta para `ai_calls.id` (a resposta EXATA) e copia `prompt_version`/`lead_id` no momento do voto. O unique `(user_id, ai_call_id)` faz o segundo clique **trocar** o voto em vez de duplicar — sem isso a "taxa de aprovação" viraria contagem de cliques. `POST /messages/reply` passou a devolver `call_id`; a abertura automática da conversa é script local (não é IA) e por isso não recebe voto.
+
+**Coerência ao recarregar:** a sugestão tem que continuar avaliável depois de reabrir a conversa, então `messages.call_id` guarda a chamada que a gerou (sem FK: a telemetria é descartável) e `GET /messages/lead/{id}` devolve `call_id` **e** `rating` (voto já dado, lido de `ai_feedback` escopado pelo usuário). No front, `fromApiMessage` reidrata `callId` e o voto, e o mapa de votos é zerado ao trocar de lead / "Nova conversa". Conversa antiga sem `call_id` simplesmente não mostra 👍/👎 (não há o que avaliar).
+
+| Método | Rota | Devolve |
+|--------|------|---------|
+| `POST` | `/api/v1/llmops/feedback` | grava/troca o voto (201); chamada de outro usuário ou inexistente → **404** |
+| `GET` | `/api/v1/llmops/quality?range=24h\|7d\|30d` | avaliados, positivos, negativos, taxa de aprovação, breakdown por `prompt_version` e os 5 últimos 👎 com motivo |
+
+**Tela `/llmops`:** aba **Qualidade** com os cartões, a tabela por versão do prompt (é ela que liga "piorou" à mudança do prompt) e a lista de 👎 recentes. Abaixo de 80% de aprovação o cartão fica em alerta. No copiloto (`/abordagem`) o 👍/👎 fica ao lado do "Copiar mensagem", com voto otimista e desfeito se a API falhar.
+
+**Avaliação automática (promptfoo, MIT — local, sem conta):** `backend/evals/promptfoo.yaml` carrega o prompt REAL do produto via `vars: system: file://../app/prompts/abordagem.md` (avaliar uma cópia não provaria nada) e um `copiloto_prompt.json` monta o chat `system` + `{{cliente}}`. O `defaultTest` repete os **dois guardrails do `message_service`**: JSON com `raciocinio`+`mensagem` (contrato de `_parse_reply`) e nenhum valor além do preço configurado (contrato de `assert_prices_ok`). Os testes cobrem abertura sem link/preço, pergunta de preço, pedido de domínio/hospedagem fora do escopo e objeção pedindo valor menor.
+
+Roda no CI (`.github/workflows/llmops-eval.yml`): `validate` **bloqueia** (barato, não gasta token) e `eval` é **não-bloqueante** (`continue-on-error`) rodando só quando `OPENROUTER_API_KEY` existe como secret — o provedor é um modelo `:free`, com rate limit e variação de resposta, então vermelho acidental não pode impedir merge. O resultado vai como artefato de `backend/promptfoo-output.json`, o MESMO caminho do `-o` (sem `-o` o promptfoo não grava arquivo e o upload não teria o que enviar). Versão **pinada** (`0.119.0`): promptfoo ≥0.120 exige Node ≥22.22 e o ambiente atual tem 22.14. Local: `cd backend && npx promptfoo@0.119.0 eval -c evals/promptfoo.yaml`.
+
+**Testes:** `backend/tests/test_llmops_quality.py` (**16**) — 401, voto ligado à chamada, segundo voto troca, chamada de outro usuário/inexistente 404, `rating` inválido 422, taxa de aprovação, agrupamento por versão, isolamento entre usuários, janela de tempo, limite de 5 👎, sugestão recarregada preservando `call_id`+`rating`, abertura por script sem `call_id` e voto alheio não vazando no histórico. Total do backend: **348 testes** + 6 de integração do pgvector.
+
+### 13.9 Guardrails e segurança (fase 2, conclusão)
+
+**`security_events`** (modelo `models/security_event_model.py`): uma linha por vez que uma defesa atuou. `user_id` é nullable (rate limit de auth acontece antes de saber quem é), o IP nunca é gravado cru — só `ip_hash = sha256(SECRET_KEY + ip)[:32]`, o suficiente para correlacionar tentativas sem guardar dado pessoal.
+
+| Onde grava | `kind` | Detalhe |
+|---|---|---|
+| `dependencies/rate_limit.py` (auth e user) | `rate_limited` | `auth` / `user` |
+| `dependencies/auth.py::get_current_user` | `invalid_token` | `decode_failed` / `user_not_found` |
+| `AuthService.login` | `login_failed` | `unknown_email` / `wrong_password` (nunca o e-mail digitado) |
+| `LLMClient._budget_guard` | `budget_exceeded` | — |
+| `routes/excavator.py` (cota 0) | `quota_exceeded` | `limite=<n>` |
+
+Escrita centralizada em `services/security_service.py::record_event`: nunca levanta exceção (falha vira `security_event_record_failed` e a request segue). A tabela é lida **escopada por `user_id`** como o resto do painel — evento sem usuário (rate limit de auth, e-mail inexistente) fica fora de qualquer painel por isolamento, não por bug.
+
+**Endpoint:** `GET /api/v1/llmops/guardrails?range=…` junta duas perguntas diferentes — `ai_calls` (o que a IA gerou e foi **rejeitado**: `bloqueios`, `retries_formato`, `fallback_prosa` e `violacoes` por `guardrail`) e `security_events` (`eventos` por tipo com `ultimo`, `total_eventos` e os 10 `ultimos` com rota/`request_id`).
+
+**Tela:** aba **Guardrails** com os cartões de bloqueio/retry/fallback/eventos, a tabela de violações da IA, a tabela de defesas da aplicação e a lista dos últimos eventos (rota + `request_id` para investigar no log).
+
+**Alertas (`GET /api/v1/llmops/alerts?range=…`):** regras de leitura, nada é gravado nem enviado. Limiares em `llmops_service.py`: teto ≥ 80% (aviso) e ≥ 100% (crítico); taxa de erro ≥ 10% (aviso) / ≥ 25% (crítico) **só com ≥ 10 chamadas** (amostra menor é ruído); guardrail bloqueando ≥ 20% das chamadas; ≥ 20 `rate_limited`; ≥ 10 `login_failed`. A tela mostra os alertas acima dos cartões da Visão geral.
+
+**Testes:** `backend/tests/test_llmops_security.py` (**18**) — 401 nos dois endpoints, período vazio, contagem de violações/status, eventos por tipo com `ultimo`, lista de 10 mais recentes, isolamento entre usuários, evento gravado pelo rate limit (com `ip_hash`), pelo login errado e pelo token inválido, evento do teto de gasto, alertas de erro/guardrail/teto (e amostra pequena não alertando), purga da retenção e falha de gravação que não levanta. Total do backend: **372 testes** (366 da suíte padrão + 6 de integração do pgvector).
+
+### 13.10 Observabilidade opcional (fase 4)
+
+Camada 2 do plano, **sem trocar a fonte da verdade**: `ai_calls` e a tela continuam funcionando sozinhos. `app/observability.py` liga o que estiver configurado:
+
+| Variável | Efeito |
+|---|---|
+| `SENTRY_DSN` | `sentry_sdk.init(environment, send_default_pii=False, traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE)`. Sem DSN, inerte |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | TracerProvider + `OTLPSpanExporter` HTTP + `FastAPIInstrumentor`. `/v1/traces` é anexado se faltar; `/health` fica fora. Ex.: `https://cloud.langfuse.com/api/public/otel` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | `chave=valor,chave2=valor2` (o Langfuse usa `Authorization=Basic <base64 de public:secret>`) |
+| `OTEL_SERVICE_NAME` | `service.name` do resource (default `syslink`) |
+
+Cada chamada de IA vira um span `llm.<feature>` emitido no MESMO ponto que grava `ai_calls` (`LLMClient._record`), com os atributos `gen_ai.system`, `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`/`output_tokens`, `llm.latency_ms`, `llm.cost_usd`, `llm.status`, `llm.call_id`, `llm.lead_id` — o conjunto que o Langfuse entende. Sem endpoint configurado, `emit_llm_span` é no-op (nenhum import de OTel no caminho quente).
+
+**Retenção (LGPD):** `LLMOPS_RETENTION_DAYS` (default 90, 0 desativa). No startup, `AiCallRepository.purge_before` apaga `ai_calls` vencidas; falha vira warning e a API sobe normalmente.
+
+### 13.11 Pendências conhecidas
+
+- `npm run api:sync` não foi rodado: os tipos de `/llmops` em `src/api/llmops.ts` seguem escritos à mão, espelhando `schemas/llmops_schema.py`.
+- A tela não foi inspecionada visualmente (somente build/typecheck + testes da API): as abas Custos, Qualidade e Guardrails nunca foram abertas num navegador neste ambiente.
+- O eval do promptfoo e o workflow do CI não foram executados (exigem `OPENROUTER_API_KEY` e GitHub); localmente só o `promptfoo validate` foi validado.
+- Preço de Apify/Tavily é de **tabela** (planos pagos/free tier mensal variam): a tela mostra as unidades para permitir recalcular.
+- Trace/Sentry não têm teste automatizado (são no-op sem env var); a verificação é "não quebrou nada" + log `otel_tracing_enabled`/`sentry_enabled`.

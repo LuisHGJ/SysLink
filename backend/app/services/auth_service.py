@@ -31,6 +31,7 @@ from app.schemas.auth_schema import (
     UserResponse,
 )
 from app.services import email_service
+from app.services.security_service import record_event
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
@@ -148,14 +149,30 @@ class AuthService:
         # verificação de hash sempre executada (anti-enumeração por timing).
         if not user:
             verify_password(data.password, _dummy_hash())
+            self._log_failed_login("unknown_email")
             raise UnauthorizedError("E-mail ou senha incorretos")
         if not verify_password(data.password, user.password_hash):
+            self._log_failed_login("wrong_password", user.id)
             raise UnauthorizedError("E-mail ou senha incorretos")
         if not user.email_verified:
             raise ForbiddenError(
                 "E-mail não confirmado. Verifique sua caixa de entrada."
             )
         return TokenResponse(access_token=create_access_token(user.id))
+
+    def _log_failed_login(self, motivo: str, user_id: int | None = None) -> None:
+        """Registra a falha de login (brute force) sem guardar o e-mail.
+
+        A tabela guarda `user_id` quando a conta existe e só o motivo
+        (`unknown_email`/`wrong_password`) — nunca o e-mail digitado, que
+        pode ser de outra pessoa (enumeração).
+        """
+        record_event(
+            getattr(self.repo, "db", None),
+            "login_failed",
+            user_id=user_id,
+            detail=motivo,
+        )
 
     def confirm(self, data: ConfirmRequest) -> MessageResponse:
         user = self.repo.find_by_verification_token(data.token)

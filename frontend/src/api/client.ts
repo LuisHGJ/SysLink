@@ -90,7 +90,11 @@ async function readError(res: Response): Promise<ApiError> {
   return new ApiError(problemMessage(body, res.status), res.status);
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+/** Request autenticado com tratamento de erro padrão (problem+json).
+ * Exportado para os módulos de API separados (`llmops.ts`) reusarem a
+ * mesma conversão de erro e o mesmo redirect de 401.
+ */
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
@@ -176,6 +180,10 @@ export interface ChatMessage {
 /** Mensagem persistida no histórico — o `raciocinio` completa o card da IA. */
 export interface StoredMessage extends ChatMessage {
   raciocinio?: string | null;
+  /** Chamada de IA que gerou a sugestão (null na abertura por script). */
+  call_id?: number | null;
+  /** Voto já dado ("up" | "down"); null/ausente = não avaliada. */
+  rating?: string | null;
 }
 
 export interface SavedMessage {
@@ -183,6 +191,7 @@ export interface SavedMessage {
   texto: string;
   lead_id?: number | null;
   raciocinio?: string | null;
+  call_id?: number | null;
 }
 
 /** Carrega o histórico da conversa com um lead (404 se o lead não for seu). */

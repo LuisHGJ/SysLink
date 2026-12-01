@@ -6,6 +6,7 @@ import uuid
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
+from structlog.contextvars import bind_contextvars, clear_contextvars
 
 from app.config import settings
 from app.logging_config import get_logger
@@ -54,27 +55,34 @@ class RequestIDMiddleware(BaseHTTPMiddleware):
         raw_id = request.headers.get("x-request-id", "")
         request_id = raw_id if _REQUEST_ID_RE.fullmatch(raw_id) else str(uuid.uuid4())
         request.state.request_id = request_id
+        # Amarra o id no contexto do structlog: TODA linha de log da request
+        # (inclusive as do service de IA) passa a carregar o request_id sem
+        # ter que repassá-lo por parâmetro. É o que liga a chamada em
+        # `ai_calls` ao log e ao problem+json.
+        bind_contextvars(request_id=request_id)
         start = time.time()
 
         logger.info(
             "request_start",
-            request_id=request_id,
             method=request.method,
             path=request.url.path,
         )
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
 
-        duration_ms = round((time.time() - start) * 1000, 2)
-        logger.info(
-            "request_end",
-            request_id=request_id,
-            status=response.status_code,
-            duration_ms=duration_ms,
-        )
+            duration_ms = round((time.time() - start) * 1000, 2)
+            logger.info(
+                "request_end",
+                status=response.status_code,
+                duration_ms=duration_ms,
+            )
 
-        response.headers["x-request-id"] = request_id
-        return response
+            response.headers["x-request-id"] = request_id
+            return response
+        finally:
+            # Contexto é por task: limpar evita vazar id entre requests.
+            clear_contextvars()
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):

@@ -27,6 +27,9 @@ class ReplyResponse(BaseModel):
     """Sugestão da IA: raciocínio (só para o vendedor) + mensagem a enviar."""
     raciocinio: str
     mensagem: str
+    # Id da chamada em `ai_calls`: é o que liga o 👍/👎 da tela à chamada
+    # exata (prompt/modelo/custo). None quando a telemetria não gravou.
+    call_id: int | None = None
 
 
 class SaveMessageRequest(BaseModel):
@@ -42,6 +45,8 @@ class SaveMessageRequest(BaseModel):
     lead_id: int | None = Field(None, ge=1)
     # Raciocínio da sugestão da IA (None para fala do cliente).
     raciocinio: str | None = Field(None, max_length=5000)
+    # Chamada de IA que gerou a sugestão (None na abertura por script).
+    call_id: int | None = Field(None, ge=1)
 
 
 class StoredMessage(BaseModel):
@@ -49,6 +54,10 @@ class StoredMessage(BaseModel):
     autor: Literal["cliente", "vendedor"]
     texto: str
     raciocinio: str | None = None
+    # Sugestão gerada por IA: id da chamada (habilita 👍/👎 após reload).
+    call_id: int | None = None
+    # Voto já dado pelo usuário ("up"/"down"); None = não avaliada.
+    rating: str | None = None
 
 
 class ConversationSummary(BaseModel):

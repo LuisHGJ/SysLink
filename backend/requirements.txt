@@ -30,6 +30,11 @@ python-multipart==0.0.20
 # ─── Logging / Observabilidade ──────────────────────────────────
 structlog==24.4.0
 sentry-sdk[fastapi]==2.19.0
+# Trace opcional (OTLP → Langfuse/Collector). Sem OTEL_EXPORTER_OTLP_ENDPOINT
+# nada é exportado; as libs já ficam instaladas para ligar com 1 env var.
+opentelemetry-sdk==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-instrumentation-fastapi==0.66b3
 
 # ─── Testes ─────────────────────────────────────────────────────
 pytest==8.3.4

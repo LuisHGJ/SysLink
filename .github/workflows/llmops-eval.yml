@@ -1,0 +1,65 @@
+# Avaliação do copiloto no CI (fase 3 do LLMOps).
+#
+# Dois estágios no mesmo job:
+# 1. `validate` — barato e sempre roda: quebra o CI se o YAML/prompt ficar
+#    inválido (não chama modelo, não gasta token);
+# 2. `eval` — só roda com OPENROUTER_API_KEY configurado como secret. Sem o
+#    secret, o passo imprime o motivo e sai com sucesso: um fork não tem
+#    como falhar por falta de chave.
+#
+# Roda quando o prompt, a suíte ou o serviço do copiloto mudam — é o
+# conjunto que a avaliação protege.
+name: LLMOps — avaliação do copiloto
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "backend/app/prompts/**"
+      - "backend/evals/**"
+      - "backend/app/services/message_service.py"
+      - ".github/workflows/llmops-eval.yml"
+
+jobs:
+  promptfoo:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Pinar a versão: a suíte é contrato, não deve mudar sozinha a cada run.
+      - name: Valida a configuração da suíte
+        run: npx -y promptfoo@0.119.0 validate -c evals/promptfoo.yaml
+
+      # NÃO-BLOQUEANTE de propósito: o provedor é um modelo `:free`, com
+      # rate limit e variação de resposta. Um vermelho acidental no PR não
+      # pode impedir merge — o resultado vira artefato para leitura.
+      - name: Roda a avaliação
+        continue-on-error: true
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          PROMPTFOO_DISABLE_TELEMETRY: "1"
+          PROMPTFOO_DISABLE_UPDATE: "1"
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "OPENROUTER_API_KEY ausente: avaliação pulada (só a validação da config rodou)."
+            exit 0
+          fi
+          npx -y promptfoo@0.119.0 eval -c evals/promptfoo.yaml \
+            --no-progress-bar \
+            -o promptfoo-output.json
+
+      - name: Guarda o resultado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: promptfoo-resultado
+          # Mesmo caminho do `-o` acima: é o arquivo que o eval gera.
+          path: backend/promptfoo-output.json
+          if-no-files-found: ignore

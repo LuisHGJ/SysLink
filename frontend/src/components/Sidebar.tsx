@@ -1,7 +1,7 @@
 "use client";
 
 import { clearToken } from "@/api/auth";
-import { LogOut, Moon, Sun } from "lucide-react";
+import { Activity, LogOut, Moon, Sun } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -95,6 +95,11 @@ const NAV_ITEMS = [
         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
       </svg>
     ),
+  },
+  {
+    href: "/llmops",
+    label: "LLMOps",
+    icon: <Activity size={20} aria-hidden="true" />,
   },
 ];
 

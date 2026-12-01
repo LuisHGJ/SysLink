@@ -12,9 +12,8 @@ responder por causa do RAG.
 A chamada HTTP fica isolada em `_embed()` para os testes substituírem sem
 rede (mesmo padrão de `MessageService._chat` e `_offline_tavily`).
 """
-import httpx
-
 from app.config import settings
+from app.services.llm_client import LLMClient, LLMError
 
 # Um lote por vez: 96 textos cabem no limite de tokens da maioria dos
 # modelos e evitam payload gigante.
@@ -31,12 +30,16 @@ class EmbeddingService:
         api_key: str | None = None,
         base_url: str | None = None,
         model: str | None = None,
+        recorder=None,
     ):
         self.api_key = api_key if api_key is not None else settings.embedding_api_key
         self.base_url = (
             base_url if base_url is not None else settings.embedding_base_url
         ).rstrip("/")
         self.model = model if model is not None else settings.embedding_model
+        # `AiCallRepository` opcional — liga a telemetria de tokens/custo
+        # das chamadas de embedding no painel de LLMOps.
+        self.recorder = recorder
 
     @property
     def enabled(self) -> bool:
@@ -69,31 +72,24 @@ class EmbeddingService:
         return corpo
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
-        """POST no provedor — isolado para os testes (monkeypatch)."""
+        """POST no provedor — isolado para os testes (monkeypatch).
+
+        A chamada passa pelo `LLMClient` (medição de tokens/custo/latência);
+        o corpo continua vindo de `_payload`, que é o que os testes cobrem.
+        """
         try:
-            async with httpx.AsyncClient(
-                timeout=settings.embedding_timeout_seconds
-            ) as cliente:
-                resposta = await cliente.post(
-                    f"{self.base_url}/embeddings",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=self._payload(texts),
-                )
-        except httpx.HTTPError as exc:
-            raise EmbeddingUnavailable(f"falha de rede: {exc}") from None
-
-        if resposta.status_code != 200:
-            raise EmbeddingUnavailable(
-                f"provedor respondeu {resposta.status_code}"
+            resultado = await LLMClient(self.recorder).embed(
+                texts=texts,
+                body=self._payload(texts),
+                api_key=self.api_key,
+                base_url=self.base_url,
+                model=self.model,
+                timeout=settings.embedding_timeout_seconds,
             )
+        except LLMError as exc:
+            raise EmbeddingUnavailable(exc.detail or str(exc)) from None
 
-        dados = resposta.json().get("data") or []
-        # Alguns provedores devolvem fora de ordem — reordena por `index`.
-        dados = sorted(dados, key=lambda item: item.get("index", 0))
-        vetores = [item["embedding"] for item in dados]
+        vetores = resultado.vectors or []
         if len(vetores) != len(texts):
             raise EmbeddingUnavailable("resposta com quantidade de vetores errada")
         return vetores

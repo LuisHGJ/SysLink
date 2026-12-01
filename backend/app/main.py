@@ -11,6 +11,8 @@ from app.error_handlers import register_error_handlers
 from app.logging_config import get_logger, setup_logging
 from app.middleware import RequestIDMiddleware, SecurityHeadersMiddleware
 from app.models.lead_chunk_model import set_vector_available
+from app.observability import setup_observability
+from app.repositories.ai_call_repository import seed_default_prices
 from app.services.excavator_service import close_http_client
 
 logger = get_logger(__name__)
@@ -50,6 +52,20 @@ def _ensure_message_raciocinio_column() -> None:
         )
 
 
+def _ensure_message_call_id_column() -> None:
+    """Migração leve: `messages.call_id` (liga a sugestão à chamada de IA).
+
+    Sem esta coluna, as mensagens salvas antes da fase 3 do LLMOps voltam
+    sem `call_id` — e a sugestão recarregada perde o 👍/👎.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text("ALTER TABLE messages ADD COLUMN IF NOT EXISTS call_id INTEGER")
+        )
+
+
 def _enable_pgvector() -> None:
     """`CREATE EXTENSION vector` — precisa rodar ANTES do `create_all`.
 
@@ -67,6 +83,51 @@ def _enable_pgvector() -> None:
         logger.info("pgvector_enabled")
     except Exception as exc:  # noqa: BLE001
         logger.warning("pgvector_unavailable", error=str(exc))
+
+
+def _seed_llm_prices() -> None:
+    """Semeia `llm_prices` com os defaults (idempotente).
+
+    A sessão é criada AQUI, ligada ao `engine` do módulo (`main.engine`),
+    porque a suíte de testes troca esse global pelo SQLite em memória —
+    usar o `SessionLocal` de `database.py` abriria conexão com o Postgres
+    de verdade.
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    sessao = sessionmaker(bind=engine)()
+    try:
+        criados = seed_default_prices(sessao)
+        if criados:
+            logger.info("llm_prices_seeded", criados=criados)
+    finally:
+        sessao.close()
+
+
+def _purge_old_ai_calls() -> None:
+    """Retenção do histórico de chamadas (LGPD): apaga o que venceu.
+
+    `ai_calls` guarda prompt/resposta quando `LLMOPS_STORE_PROMPTS` está
+    ligado e, mesmo desligado, acumula uma linha por chamada. 0 desativa.
+    A purga roda no startup e nunca derruba a API (falha vira warning).
+    """
+    if settings.llmops_retention_days <= 0:
+        return
+    from datetime import UTC, datetime, timedelta
+    from sqlalchemy.orm import sessionmaker
+
+    from app.repositories.ai_call_repository import AiCallRepository
+
+    limite = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+        days=settings.llmops_retention_days
+    )
+    sessao = sessionmaker(bind=engine)()
+    try:
+        apagadas = AiCallRepository(sessao).purge_before(limite)
+        if apagadas:
+            logger.info("ai_calls_purged", apagadas=apagadas)
+    finally:
+        sessao.close()
 
 
 def _ensure_rag_indexes() -> None:
@@ -103,7 +164,10 @@ async def lifespan(app: FastAPI):
         Base.metadata.create_all(bind=engine)
         _ensure_lead_user_column()
         _ensure_message_raciocinio_column()
+        _ensure_message_call_id_column()
         _ensure_rag_indexes()
+        _seed_llm_prices()
+        _purge_old_ai_calls()
     except Exception as exc:
         # Em testes o banco é SQLite override; em produção a causa fica no
         # log (engolir em silêncio esconderia o banco fora do ar).
@@ -139,6 +203,9 @@ app.add_middleware(
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
+# ── Observabilidade (opcional: sem env var, é no-op) ─────────────
+setup_observability(app)
+
 # ── Handlers de erro ─────────────────────────────────────────────
 register_error_handlers(app)
 
@@ -159,6 +226,7 @@ from app.routes.excavator import router as excavator_router  # noqa: E402
 from app.routes.settings import router as settings_router  # noqa: E402
 from app.routes.messages import router as messages_router  # noqa: E402
 from app.routes.rag import router as rag_router  # noqa: E402
+from app.routes.llmops import router as llmops_router  # noqa: E402
 
 app.include_router(auth_router)
 app.include_router(leads_router)
@@ -166,3 +234,4 @@ app.include_router(excavator_router)
 app.include_router(settings_router)
 app.include_router(messages_router)
 app.include_router(rag_router)
+app.include_router(llmops_router)

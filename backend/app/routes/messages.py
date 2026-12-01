@@ -14,6 +14,7 @@ from app.dependencies.auth import get_current_user
 from app.dependencies.rate_limit import rate_limit_user
 from app.exceptions import NotFoundError
 from app.models.user_model import User
+from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.lead_repository import LeadRepository
 from app.repositories.message_repository import MessageRepository
 from app.repositories.settings_repository import SettingsRepository
@@ -59,9 +60,20 @@ def _get_repos(
     return LeadRepository(db, user.id), MessageRepository(db, user.id)
 
 
-def _to_stored(msg) -> StoredMessage:
+def _get_feedback_repo(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> FeedbackRepository:
+    return FeedbackRepository(db, user.id)
+
+
+def _to_stored(msg, rating: str | None = None) -> StoredMessage:
     return StoredMessage(
-        autor=msg.autor, texto=msg.texto, raciocinio=msg.raciocinio
+        autor=msg.autor,
+        texto=msg.texto,
+        raciocinio=msg.raciocinio,
+        call_id=msg.call_id,
+        rating=rating,
     )
 
 
@@ -87,12 +99,21 @@ async def list_conversations(
 async def load_conversation(
     lead_id: int,
     repos: tuple[LeadRepository, MessageRepository] = Depends(_get_repos),
+    feedback: FeedbackRepository = Depends(_get_feedback_repo),
 ):
-    """Carrega o historico da conversa com um lead (ordem da troca)."""
+    """Carrega o historico da conversa com um lead (ordem da troca).
+
+    Cada sugestão volta com `call_id` e o voto já dado (`rating`): sem isso
+    o 👍/👎 desapareceria da tela ao reabrir a conversa.
+    """
     lead_repo, message_repo = repos
     if lead_repo.get_by_id(lead_id) is None:
         raise NotFoundError("Lead não encontrado")
-    return [_to_stored(m) for m in message_repo.by_lead(lead_id)]
+    mensagens = message_repo.by_lead(lead_id)
+    votos = feedback.ratings_by_call(
+        [m.call_id for m in mensagens if m.call_id is not None]
+    )
+    return [_to_stored(m, votos.get(m.call_id)) for m in mensagens]
 
 
 @router.post("", response_model=StoredMessage, status_code=201)
@@ -110,6 +131,7 @@ async def save_message(
             "texto": data.texto,
             "lead_id": data.lead_id,
             "raciocinio": data.raciocinio,
+            "call_id": data.call_id,
         }
     )
     return _to_stored(msg)

@@ -20,6 +20,25 @@ export interface ChatMessage {
 export interface ReplyResponse {
   raciocinio: string;
   mensagem: string;
+  /** Id da chamada em `ai_calls` — o 👍/👎 usa para avaliar ESTA resposta. */
+  call_id: number | null;
+}
+
+export type FeedbackRating = "up" | "down";
+
+/** Avalia uma resposta do copiloto (reenviar troca o voto). */
+export async function sendFeedback(aiCallId: number, rating: FeedbackRating): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/v1/llmops/feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ ai_call_id: aiCallId, rating }),
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) handleUnauthorized();
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail ?? `Erro ao registrar a avaliação: ${res.status}`);
+  }
 }
 
 export async function generateReply(

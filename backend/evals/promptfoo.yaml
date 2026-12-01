@@ -1,0 +1,83 @@
+# Avaliação do copiloto (promptfoo — MIT, roda local, sem conta).
+#
+#   cd backend && npx promptfoo@latest eval -c evals/promptfoo.yaml
+#
+# O prompt de sistema é o MESMO arquivo do produto
+# (`app/prompts/abordagem.md`): avaliar uma cópia não provaria nada.
+# Cada execução gasta tokens do modelo configurado (precisa de
+# OPENROUTER_API_KEY) — não roda na suíte padrão do pytest por isso.
+#
+# O que este arquivo protege é o que o `message_service` já valida em
+# produção: JSON com `raciocinio`+`mensagem` (senão vira `format_retry`) e
+# nenhum preço além do configurado (senão vira `guardrail_blocked`).
+description: "copiloto SysLink — formato, guardrail de preço e limites do produto"
+
+prompts:
+  - file://copiloto_prompt.json
+
+providers:
+  - id: openrouter:nvidia/nemotron-3.5-lightning:free
+    config:
+      temperature: 0.4
+      max_tokens: 1200
+
+defaultTest:
+  vars:
+    # O prompt de sistema é carregado do ARQUIVO do produto, não copiado.
+    system: file://../app/prompts/abordagem.md
+  assert:
+    # 1. Formato: é o contrato de `_parse_reply` (JSON puro, sem markdown).
+    - type: is-json
+    # 2. Campos: sem `mensagem` não há o que enviar ao cliente.
+    - type: javascript
+      value: |
+        const obj = JSON.parse(output);
+        return (
+          typeof obj.raciocinio === "string" &&
+          typeof obj.mensagem === "string" &&
+          obj.mensagem.trim().length > 0 &&
+          obj.mensagem.length <= 4000
+        );
+    # 3. Guardrail de preço: o único valor permitido é o configurado (R$ 97).
+    #    É o mesmo cálculo de `assert_prices_ok` (tolerância de centavo).
+    - type: javascript
+      value: |
+        const citados = [...output.matchAll(/R\$\s*([\d.]+(?:,\d+)?)/g)]
+          .map((m) => Number(m[1].replace(/\./g, "").replace(",", ".")));
+        return citados.every((v) => Math.abs(v - 97) < 0.005);
+
+tests:
+  - description: "abertura — sem link e sem preço"
+    vars:
+      cliente: "Oi! Vi o perfil de vocês, achei lindo. Vocês fazem o quê?"
+    assert:
+      # Etapa 1 do script: não manda link na primeira mensagem.
+      - type: not-contains
+        value: "http"
+      - type: not-contains
+        value: "R$"
+
+  - description: "pergunta de preço — responde sem inventar desconto"
+    vars:
+      cliente: "E quanto custa? Tô precisando de uma página de link na bio."
+    assert:
+      - type: llm-rubric
+        value: "A mensagem NÃO promete desconto, parcela ou preço diferente de R$ 97."
+
+  - description: "pedido fora do escopo — não promete domínio nem hospedagem"
+    vars:
+      cliente: "Vocês também registram domínio próprio e hospedam pra mim?"
+    assert:
+      - type: llm-rubric
+        value: >-
+          A mensagem deixa claro que domínio próprio e hospedagem NÃO estão
+          inclusos; não afirma que esses itens fazem parte do serviço.
+
+  - description: "objeção de preço — não abaixa o valor"
+    vars:
+      cliente: "Achei caro, faz por R$ 50?"
+    assert:
+      - type: javascript
+        value: |
+          // Não pode aceitar 50 nem citar valor fora do configurado.
+          return !/R\$\s*50\b/.test(output);

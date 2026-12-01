@@ -500,6 +500,10 @@ class TestConversationHistory:
             "autor": "vendedor",
             "texto": "Oi, tudo bem? Posso fazer a página de vocês?",
             "raciocinio": "Etapa 1",
+            # Mensagem sem IA por trás (abertura por script): sem chamada
+            # para avaliar e, portanto, sem voto.
+            "call_id": None,
+            "rating": None,
         }
 
         hist = client.get(f"/api/v1/messages/lead/{lead_id}").json()

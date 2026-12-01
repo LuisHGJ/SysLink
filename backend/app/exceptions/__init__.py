@@ -69,6 +69,25 @@ class DailyQuotaError(RateLimitError):
         )
 
 
+class BudgetExceededError(RateLimitError):
+    """Teto diário de gasto com IA atingido → HTTP 429 + Retry-After.
+
+    Diferente da cota de perfis (volume), aqui o limite é em DÓLAR: o
+    gasto do dia (chamadas de IA + Apify/Tavily) já passou do teto do
+    usuário, então a chamada é barrada ANTES de sair para o provedor.
+    """
+
+    def __init__(
+        self, retry_after_seconds: int, limit_usd: float, spent_usd: float = 0.0
+    ):
+        super().__init__(retry_after_seconds)
+        horas = max(1, retry_after_seconds // 3600)
+        self.detail = (
+            f"Teto diário de US$ {limit_usd:.2f} em IA atingido "
+            f"(gasto: US$ {spent_usd:.2f}). O teto renova em ~{horas}h."
+        )
+
+
 class ExternalServiceError(RuntimeError):
     """Falha em serviço externo (Apify, OpenRouter) com mensagem SEGURA.
 

@@ -469,6 +469,43 @@
   background: var(--color-primary-hover);
 }
 
+/* Copiar + avaliar na mesma linha: o voto fica ao lado do que ele avalia. */
+.sugestaoAcoes {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  flex-wrap: wrap;
+}
+
+.votos {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--color-bg-tertiary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--border-radius-md);
+  padding: 2px;
+}
+
+.votoBtn {
+  background: none;
+  border: none;
+  border-radius: var(--border-radius-sm);
+  padding: 0.25rem 0.5rem;
+  font-size: var(--font-size-sm);
+  line-height: 1;
+  opacity: 0.6;
+  transition: opacity var(--transition-fast), background var(--transition-fast);
+}
+
+.votoBtn:hover {
+  opacity: 1;
+}
+
+.votoAtivo {
+  background: var(--color-primary-muted);
+  opacity: 1;
+}
+
 .loadingRow {
   display: flex;
   align-items: center;

@@ -20,11 +20,14 @@ from collections import defaultdict, deque
 from typing import Callable, Deque
 
 from fastapi import Depends, Request
+from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.database import get_db
 from app.dependencies.auth import get_current_user
 from app.exceptions import RateLimitError
 from app.models.user_model import User
+from app.services.security_service import record_event
 
 WINDOW_SECONDS = 60
 
@@ -92,19 +95,26 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-async def rate_limit_auth(request: Request) -> None:
+async def rate_limit_auth(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> None:
     """5 req/min por IP nos endpoints públicos de auth (padrão da settings)."""
     limit = settings.rate_limit_auth_per_minute
     if limit <= 0:
         return
     key = f"auth:{_client_ip(request)}"
     if not limiter.hit(key, limit):
+        # A tentativa barrada é o sinal de abuso: fica registrada para a
+        # aba de Guardrails (sem user_id: aqui ninguém está autenticado).
+        record_event(db, "rate_limited", request=request, detail="auth")
         raise RateLimitError(limiter.retry_after(key))
 
 
 async def rate_limit_user(
     request: Request,
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> None:
     """100 req/min por user_id nas rotas autenticadas."""
     limit = settings.rate_limit_user_per_minute
@@ -112,4 +122,5 @@ async def rate_limit_user(
         return
     key = f"user:{user.id}"
     if not limiter.hit(key, limit):
+        record_event(db, "rate_limited", request=request, user_id=user.id, detail="user")
         raise RateLimitError(limiter.retry_after(key))

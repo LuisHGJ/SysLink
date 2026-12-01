@@ -67,6 +67,15 @@ def _redact_text(value: str) -> str:
     return value
 
 
+def redact_text(value: str) -> str:
+    """Redação de PII em texto livre (mesmos padrões do log).
+
+    Usado fora do pipeline do structlog — ex.: o preview de prompt gravado
+    em `ai_calls` passa por aqui antes de ir para o banco.
+    """
+    return _redact_text(value)
+
+
 def _redact(value, key: str = ""):
     """Redige recursivamente valores de strings e chaves sensíveis."""
     if isinstance(value, str):

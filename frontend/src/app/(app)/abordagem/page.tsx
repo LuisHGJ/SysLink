@@ -9,8 +9,8 @@ import {
   settingsApi,
 } from "@/api/client";
 import type { ConversationSummary, StoredMessage } from "@/api/client";
-import { generateReply } from "@/api/messages";
-import type { ChatMessage } from "@/api/messages";
+import { generateReply, sendFeedback } from "@/api/messages";
+import type { ChatMessage, FeedbackRating } from "@/api/messages";
 import type { Lead } from "@/api/types";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
@@ -21,7 +21,16 @@ type Entry = {
   id: number;
 } & (
   | { kind: "cliente"; texto: string }
-  | { kind: "sugestao"; raciocinio: string; mensagem: string }
+  | {
+      kind: "sugestao";
+      raciocinio: string;
+      mensagem: string;
+      /** Id da chamada de IA — só a sugestão gerada pela IA tem (a abertura
+       *  é script local, então não recebe 👍/👎). */
+      callId?: number | null;
+      /** Voto que voltou do histórico (para o botão já aparecer marcado). */
+      voto?: FeedbackRating | null;
+    }
 );
 
 /** Histórico no formato da API (cliente→user, vendedor→assistant no backend). */
@@ -43,6 +52,8 @@ function fromApiMessage(m: StoredMessage, id: number): Entry {
     kind: "sugestao",
     raciocinio: m.raciocinio ?? "",
     mensagem: m.texto,
+    callId: m.call_id ?? null,
+    voto: m.rating === "up" || m.rating === "down" ? m.rating : null,
   };
 }
 
@@ -122,6 +133,8 @@ export default function AbordagemPage() {
   const [loading, setLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  /** Voto já enviado por entrada (id da entrada → 👍/👎). */
+  const [votos, setVotos] = useState<Record<number, FeedbackRating>>({});
 
   // ── Lead aberto (?lead=<id> na URL — vem do botão da tabela ou do
   //    clique na lista de conversas). Estado, não leitura única da montagem,
@@ -151,6 +164,8 @@ export default function AbordagemPage() {
   // sobrescrever a nova.
   useEffect(() => {
     setEntries([]);
+    // Votos são por entrada da conversa aberta: trocar de lead zera a mapa.
+    setVotos({});
     setHistoryLoaded(false);
     setLead(null);
     setLeadError(null);
@@ -180,9 +195,18 @@ export default function AbordagemPage() {
     // tela: a conversa simplesmente começa do zero.
     loadConversation(leadId)
       .then((messages) => {
-        if (!cancelled && messages.length > 0) {
-          setEntries(messages.map((m) => fromApiMessage(m, nextId.current++)));
+        if (cancelled || messages.length === 0) return;
+        // Reidrata o voto junto com a mensagem: a sugestão recarregada
+        // continua avaliável e o 👍/👎 já aparece no estado certo.
+        const carregadas = messages.map((m) => fromApiMessage(m, nextId.current++));
+        const votosAnteriores: Record<number, FeedbackRating> = {};
+        for (const entry of carregadas) {
+          if (entry.kind === "sugestao" && entry.voto) {
+            votosAnteriores[entry.id] = entry.voto;
+          }
         }
+        setEntries(carregadas);
+        setVotos(votosAnteriores);
       })
       .catch(() => {
         // sem histórico salvo (ou lead não encontrado) → conversa nova
@@ -310,7 +334,16 @@ export default function AbordagemPage() {
     setLoading(true);
     try {
       const reply = await generateReply(toHistory(proximo), lead?.id);
-      setEntries((prev) => [...prev, { id: nextId.current++, kind: "sugestao", ...reply }]);
+      setEntries((prev) => [
+        ...prev,
+        {
+          id: nextId.current++,
+          kind: "sugestao",
+          raciocinio: reply.raciocinio,
+          mensagem: reply.mensagem,
+          callId: reply.call_id,
+        },
+      ]);
       // O histórico é persistido pelo BACKEND no próprio /reply (fala do
       // cliente + sugestão, num commit só) — nada a salvar daqui.
     } catch (err) {
@@ -320,6 +353,24 @@ export default function AbordagemPage() {
       setChatError(err instanceof Error ? err.message : "Erro ao gerar a resposta");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleFeedback(entry: Entry, rating: FeedbackRating) {
+    if (entry.kind !== "sugestao" || !entry.callId) return;
+    const anterior = votos[entry.id];
+    // Otimista: o voto aparece na hora; falha desfaz e avisa.
+    setVotos((prev) => ({ ...prev, [entry.id]: rating }));
+    try {
+      await sendFeedback(entry.callId, rating);
+    } catch (err) {
+      setVotos((prev) => {
+        const proximo = { ...prev };
+        if (anterior) proximo[entry.id] = anterior;
+        else delete proximo[entry.id];
+        return proximo;
+      });
+      setChatError(err instanceof Error ? err.message : "Erro ao registrar a avaliação");
     }
   }
 
@@ -337,6 +388,7 @@ export default function AbordagemPage() {
   function handleReset() {
     setChatError(null);
     setCopiedId(null);
+    setVotos({});
     // Com lead acoplado, a conversa salva é APAGADA (para não voltar no
     // reload) e recomeça pela abertura pronta; sem lead, fica vazio.
     if (lead) {
@@ -624,13 +676,41 @@ export default function AbordagemPage() {
                   <div className={styles.sugestaoCard}>
                     <p className={styles.raciocinio}>{entry.raciocinio}</p>
                     <p className={styles.mensagem}>{entry.mensagem}</p>
-                    <button
-                      type="button"
-                      className={styles.copyBtn}
-                      onClick={() => handleCopy(entry)}
-                    >
-                      {copiedId === entry.id ? "✓ Copiado" : "Copiar mensagem"}
-                    </button>
+                    <div className={styles.sugestaoAcoes}>
+                      <button
+                        type="button"
+                        className={styles.copyBtn}
+                        onClick={() => handleCopy(entry)}
+                      >
+                        {copiedId === entry.id ? "✓ Copiado" : "Copiar mensagem"}
+                      </button>
+                      {entry.callId ? (
+                        <div className={styles.votos} aria-label="Avaliar a sugestão">
+                          <button
+                            type="button"
+                            className={`${styles.votoBtn} ${
+                              votos[entry.id] === "up" ? styles.votoAtivo : ""
+                            }`}
+                            aria-pressed={votos[entry.id] === "up"}
+                            onClick={() => handleFeedback(entry, "up")}
+                            title="Resposta útil"
+                          >
+                            👍
+                          </button>
+                          <button
+                            type="button"
+                            className={`${styles.votoBtn} ${
+                              votos[entry.id] === "down" ? styles.votoAtivo : ""
+                            }`}
+                            aria-pressed={votos[entry.id] === "down"}
+                            onClick={() => handleFeedback(entry, "down")}
+                            title="Resposta ruim"
+                          >
+                            👎
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
               ),

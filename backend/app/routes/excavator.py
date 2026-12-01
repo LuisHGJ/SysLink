@@ -9,8 +9,11 @@ from app.database import get_db
 from app.dependencies.auth import get_current_user
 from app.dependencies.rate_limit import rate_limit_user
 from app.exceptions import DailyQuotaError
+from app.services.security_service import record_event
 from app.logging_config import get_logger
 from app.models.user_model import User
+from app.repositories.ai_call_repository import AiCallRepository
+from app.repositories.cost_repository import CostRepository
 from app.repositories.quota_repository import QuotaRepository
 from app.services.excavator_service import ExcavatorService
 from app.services.quota_service import QuotaService
@@ -79,8 +82,16 @@ class EmbedResponse(BaseModel):
 
 
 # ── Dependencies ──────────────────────────────────────────────────
-def get_excavator_service() -> ExcavatorService:
-    return ExcavatorService()
+def get_excavator_service(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ExcavatorService:
+    # O Escavador consome IA (classificação), embeddings e Apify/Tavily: a
+    # telemetria é gravada por usuário para o painel de custo não misturar
+    # contas. Tokens vão em `ai_calls`, resultados/créditos em `external_costs`.
+    return ExcavatorService(
+        AiCallRepository(db, user.id), CostRepository(db, user.id)
+    )
 
 
 def get_quota_service(
@@ -114,6 +125,13 @@ async def excavate(
     # 1. Reserva da cota — 0 = dia esgotado (ou corrida perdida).
     granted = quota.reserve(data.quantidade)
     if granted <= 0:
+        # Defesa atuando também é evento de segurança (aba de Guardrails).
+        record_event(
+            getattr(quota.repo, "db", None),
+            "quota_exceeded",
+            user_id=getattr(quota.repo, "user_id", None),
+            detail=f"limite={quota.limit}",
+        )
         raise DailyQuotaError(quota.seconds_until_reset(), quota.limit)
 
     # 2. Busca (só o `granted` reservado é pedido às fontes).

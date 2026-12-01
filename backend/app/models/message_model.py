@@ -29,6 +29,10 @@ class Message(Base):
     texto: Mapped[str] = mapped_column(Text, nullable=False)
     # Só para mensagens do vendedor (sugestão da IA); None no resto.
     raciocinio: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Chamada de IA que gerou a sugestão (`ai_calls.id`). É o que deixa o
+    # 👍/👎 funcionar DEPOIS de recarregar a conversa. Sem FK de propósito:
+    # a telemetria é descartável e apagá-la não pode travar o histórico.
+    call_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     criado_em: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()
     )

@@ -4,6 +4,7 @@ import json
 import re
 import traceback
 import unicodedata
+import uuid
 from urllib.parse import urlparse
 
 import httpx
@@ -12,6 +13,8 @@ from starlette.concurrency import run_in_threadpool
 from app.config import settings
 from app.exceptions import ExternalServiceError
 from app.logging_config import get_logger
+from app.services.llm_client import LLMClient, LLMError, request_id
+from app.services.tool_pricing import apify_cost, tavily_cost
 
 logger = get_logger(__name__)
 
@@ -133,12 +136,27 @@ def _normalize_dificuldade(value) -> str:
 class ExcavatorService:
     """Busca perfis REAIS do Instagram (Apify + Tavily) e classifica com IA."""
 
+    def __init__(self, recorder=None, cost_recorder=None):
+        # `AiCallRepository` opcional: a telemetria de IA (custo/latência) é
+        # gravada por usuário quando a rota constrói o service com ele.
+        # Sem recorder (testes, uso avulso) a chamada acontece igual.
+        self.recorder = recorder
+        # `CostRepository` opcional: o gasto de Apify/Tavily não é
+        # token, então vive em `external_costs` e entra na aba de Custos.
+        self.cost_recorder = cost_recorder
+        # Agrupa busca + chunks de uma MESMA escavação em `batch_id`.
+        self.batch_id: str | None = None
+
     async def excavate(self, niche: str, count: int = 30) -> list[dict]:
         """
         Busca perfis reais do Instagram para o nicho (Apify + Tavily em
         paralelo, unidos e deduplicados), depois classifica com IA
         (produto, dificuldade, confiança).
         """
+        # Lote desta escavação: busca e classificação compartilham o id,
+        # então o custo de Apify/Tavily fica ligado às chamadas de IA.
+        self.batch_id = uuid.uuid4().hex
+
         # 1. Busca real nas fontes configuradas (em paralelo)
         profiles = await self._search_profiles(niche, count)
 
@@ -247,6 +265,7 @@ class ExcavatorService:
                 )
                 continue
             groups.append(outcome)
+            self._record_source_cost(name, outcome)
 
         if not groups:
             # Nenhuma fonte respondeu → repassa a mensagem segura quando
@@ -271,6 +290,34 @@ class ExcavatorService:
                 profiles=len(profiles),
             )
         return profiles
+
+    def _record_source_cost(self, source: str, profiles: list[dict]) -> None:
+        """Grava o consumo da fonte que respondeu (nunca derruba a busca).
+
+        A Apify cobra por RESULTADO entregue, o Tavily por BUSCA (1
+        crédito, independente da quantidade). Só a resposta bem-sucedida é
+        registrada: falha não tem unidade conhecida, e inventar 1 crédito
+        seria número inventado no painel.
+        """
+        if self.cost_recorder is None:
+            return
+        if source == "Apify":
+            provider, units, kind, custo = (
+                "apify",
+                len(profiles),
+                "result",
+                apify_cost(len(profiles)),
+            )
+        else:
+            provider, units, kind, custo = "tavily", 1, "credit", tavily_cost()
+        self.cost_recorder.record(
+            provider=provider,
+            units=units,
+            unit_kind=kind,
+            cost_usd=custo,
+            request_id=request_id(),
+            batch_id=self.batch_id,
+        )
 
     @staticmethod
     def _merge_profiles(groups: list[list[dict]], limit: int) -> list[dict]:
@@ -300,18 +347,16 @@ class ExcavatorService:
         if not settings.openrouter_api_key:
             return None
         try:
-            res = await get_http_client().post(
-                f"{OPENROUTER_BASE}/embeddings",
-                headers={
-                    "Authorization": f"Bearer {settings.openrouter_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={"model": settings.ai_model, "input": text},
+            result = await LLMClient(self.recorder).embed(
+                texts=[text],
+                api_key=settings.openrouter_api_key,
+                base_url=OPENROUTER_BASE,
+                model=settings.ai_model,
                 timeout=EMBED_TIMEOUT_SECONDS,
             )
-            res.raise_for_status()
-            return res.json()["data"][0]["embedding"]
-        except Exception as exc:
+            vetores = result.vectors or []
+            return vetores[0] if vetores else None
+        except LLMError as exc:
             logger.error("embed_error", error=str(exc))
             return None
 
@@ -535,6 +580,10 @@ class ExcavatorService:
         truncar no max_tokens. Falha em um chunk deixa só aquele trecho
         sem classificação (default), sem derrubar os demais.
         """
+        # Lote desta escavação: todos os chunks daqui compartilham o id.
+        # `excavate()` já define antes da busca; chamada direta cria aqui.
+        self.batch_id = self.batch_id or uuid.uuid4().hex
+
         # Monta resumo compacto dos perfis para a IA
         summary = []
         for i, p in enumerate(profiles[:CLASSIFY_MAX_PROFILES]):
@@ -595,36 +644,27 @@ class ExcavatorService:
         resultado), então o merge em `_ai_classify` é direto. JSON ilegível
         devolve lista vazia (equivalente ao "sem classificação").
         """
-        res = await get_http_client().post(
-            f"{OPENROUTER_BASE}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {settings.openrouter_api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": settings.ai_chat_model,
-                "messages": [
-                    {"role": "system", "content": _CLASSIFY_SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Nicho alvo: {niche}\n"
-                            f"Perfis encontrados:\n"
-                            f"{json.dumps(summaries, ensure_ascii=False, indent=1)}"
-                        ),
-                    },
-                ],
-                "temperature": 0.3,
-                "max_tokens": 8000,
-                "reasoning": {"enabled": False},
-            },
+        result = await LLMClient(self.recorder).chat(
+            feature="classificacao",
+            messages=[
+                {"role": "system", "content": _CLASSIFY_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Nicho alvo: {niche}\n"
+                        f"Perfis encontrados:\n"
+                        f"{json.dumps(summaries, ensure_ascii=False, indent=1)}"
+                    ),
+                },
+            ],
+            model=settings.ai_chat_model,
+            temperature=0.3,
+            max_tokens=8000,
             timeout=CLASSIFY_TIMEOUT_SECONDS,
+            extra_payload={"reasoning": {"enabled": False}},
+            batch_id=self.batch_id,
         )
-        if res.status_code != 200:
-            raise RuntimeError(
-                f"OpenRouter {res.status_code}: {res.text[:300]}"
-            )
-        content = res.json()["choices"][0]["message"]["content"] or ""
+        content = result.content
 
         # Parse do JSON
         cleaned = re.sub(r"```(?:json)?\s*", "", content)

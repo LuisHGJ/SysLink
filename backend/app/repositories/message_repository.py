@@ -114,6 +114,7 @@ class MessageRepository:
                 autor=item["autor"],
                 texto=item["texto"],
                 raciocinio=item.get("raciocinio") or None,
+                call_id=item.get("call_id"),
             )
             for item in itens
         ]

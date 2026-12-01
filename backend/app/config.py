@@ -31,6 +31,31 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     sentry_dsn: str = ""
 
+    # ── LLMOps (telemetria de IA) ───────────────────────────────
+    # Guardar prompt/resposta em `ai_calls` dobra a PII no banco (LGPD).
+    # Desligado por padrão: só ligue em dev/depuração. Quando ligado, o
+    # trecho é truncado e passa pelo mesmo redactor do log.
+    llmops_store_prompts: bool = False
+    llmops_preview_chars: int = 2000
+    # Teto diário de gasto com IA por usuário, em US$ (chamadas de LLM +
+    # resultados Apify + buscas Tavily). 0 (ou negativo) desativa o teto.
+    # O corte acontece ANTES da chamada: passou do teto, a rota responde 429.
+    llmops_daily_budget_usd: float = 0.0
+    # Retenção do histórico de chamadas (LGPD): a purga apaga `ai_calls`
+    # mais antigas que isto no startup. 0 desativa a purga.
+    llmops_retention_days: int = 90
+
+    # ── Observabilidade opcional ────────────────────────────────
+    # Sentry: basta o DSN (o SDK já é dependência).
+    sentry_traces_sample_rate: float = 0.0
+    # OpenTelemetry via OTLP/HTTP (Langfuse Cloud, Collector, Phoenix…).
+    # Vazio = trace parse desligado; a tela `/llmops` não depende disto.
+    otel_exporter_otlp_endpoint: str = ""
+    # Headers do OTLP, no formato "chave=valor,chave2=valor2" (o Langfuse
+    # usa `Authorization=Basic <base64 de public:secret>`).
+    otel_exporter_otlp_headers: str = ""
+    otel_service_name: str = "syslink"
+
     # ── Segurança HTTP ──────────────────────────────────────────
     # Origens liberadas no CORS (vírgula). Em produção, aponte só para o
     # domínio real do frontend — nunca para localhost.

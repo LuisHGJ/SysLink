@@ -71,6 +71,17 @@ services:
       APIFY_ACTOR_ID: ${APIFY_ACTOR_ID:-apify/instagram-search-scraper}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       EXCAVATE_DAILY_PROFILE_LIMIT: ${EXCAVATE_DAILY_PROFILE_LIMIT:-50}
+      # LLMOps: prompt em `ai_calls` (PII) e teto diário de gasto em US$.
+      # `restart` não re-interpola o .env: mudou aqui, recrie o container.
+      LLMOPS_STORE_PROMPTS: ${LLMOPS_STORE_PROMPTS:-false}
+      LLMOPS_PREVIEW_CHARS: ${LLMOPS_PREVIEW_CHARS:-2000}
+      LLMOPS_DAILY_BUDGET_USD: ${LLMOPS_DAILY_BUDGET_USD:-0}
+      LLMOPS_RETENTION_DAYS: ${LLMOPS_RETENTION_DAYS:-90}
+      # Trace opcional: vazio desliga (Sentry usa o SENTRY_DSN acima).
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-syslink}
       RESEND_API_KEY: ${RESEND_API_KEY}
       RESEND_FROM: ${RESEND_FROM}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}

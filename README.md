@@ -70,6 +70,7 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **Copiloto de Abordagem** — cola a mensagem do cliente, devolve raciocínio + mensagem pronta para copiar; abre já com a ficha do lead (`?lead=<id>`), injeta os dados do vendedor, guarda o histórico por lead e lista as conversas existentes.
 - [x] **Guardrail determinístico de preço** — todo valor monetário citado pela IA (na mensagem **e** no raciocínio) é conferido contra o preço configurado; divergiu, a resposta é bloqueada. Sem preço configurado, qualquer valor citado é bloqueado.
 - [x] **E-mails transacionais** (Resend) — confirmação de conta e recuperação de senha, com modo dev que loga o link quando não há chave configurada.
+- [x] **Painel LLMOps (`/llmops`)** — custo, latência (p50/p95), taxa de erro e tokens de **toda** chamada de IA, com abas de Visão geral, Custos, Qualidade, Guardrails e Requisições. Custo calculado por tabela local de preços (nunca copiado do provedor), teto diário de gasto por usuário (429 antes de gastar), 👍/👎 por resposta e eventos de segurança (401/429/cota/teto). Trace profundo opcional: Sentry e OpenTelemetry → Langfuse com uma env var.
 - [x] **Tema escuro (padrão) e claro** com alternância na sidebar e sem flash de hidratação.
 
 ### RAG (busca avançada sobre a base de leads)
@@ -85,7 +86,7 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **Erros padronizados RFC 7807** (`application/problem+json`) em **todos** os endpoints, com `request_id` no corpo para correlacionar com o log. Stack trace nunca vai para o cliente.
 - [x] **Logging estruturado** — `structlog` em JSON, `RequestIDMiddleware` propagando `x-request-id`, redação de PII (senha, token, e-mail → `[REDACTED_*]`).
 - [x] **Validação rígida** — schema Pydantic em todo endpoint (`extra="forbid"`), normalização de enums que vêm da IA, parser de JSON tolerante a retries e fallback de prosa.
-- [x] **TDD** — **289 testes** no backend (pytest: 283 na suíte padrão + 6 de integração do pgvector), cobrindo auth, rate limit, cota, escavador, settings, mensagens, guardrails e RAG. Os testes não dependem de rede nem de chave de API (exceto os de integração do pgvector, que usam um banco descartável).
+- [x] **TDD** — **372 testes** no backend (pytest: 366 na suíte padrão + 6 de integração do pgvector), cobrindo auth, rate limit, cota, escavador, settings, mensagens, guardrails, RAG e LLMOps. Os testes não dependem de rede nem de chave de API (exceto os de integração do pgvector, que usam um banco descartável).
 - [x] **Tipos gerados do OpenAPI** no frontend (`openapi-typescript`), lint/format com Biome.
 - [x] **Docker Compose** com três serviços (`db`, `backend`, `frontend`), healthcheck no Postgres e volumes de dev com hot reload.
 - [x] **Isolamento por usuário em toda query** — lead ou conversa de outro usuário devolve 404, sem vazar existência.
@@ -102,7 +103,7 @@ Nada abaixo está pronto; boa parte é intencional (é o que torna o projeto int
 - [ ] **Publicação dos sites** — o Gerador baixa um `index.html`; não há deploy, domínio nem hospedagem automatizada do site gerado.
 - [ ] **Migrações de banco** — o Alembic está no `requirements` mas não está ligado; hoje o schema nasce do `create_all` + dois `ALTER TABLE` defensivos no lifespan.
 - [ ] **CI/CD** — não há pipeline rodando lint, testes e build a cada push.
-- [ ] **Observabilidade em produção** — Sentry e OpenTelemetry estão instrumentados como dependência, mas sem DSN configurado nem coleta ativa.
+- [ ] **Observabilidade em produção** — Sentry e OpenTelemetry já estão ligados por env var (`SENTRY_DSN`, `OTEL_EXPORTER_OTLP_ENDPOINT`), mas não há ambiente de produção nem alerta externo configurado (os alertas do painel são regras de leitura).
 - [ ] **LGPD** — faltam consentimento explícito, direito ao esquecimento (`DELETE /users/{id}/data`), soft delete/anonimização, política de retenção e termos de privacidade.
 - [ ] **Deploy** — roda só local via Docker Compose. Não há ambiente de produção.
 
@@ -115,11 +116,11 @@ Ordem provável, sem promessa de prazo (nas horas vagas, lembra?):
 | # | O que | Por quê |
 |---|-------|---------|
 | 1 | **Alembic ligado** (substituir `create_all`) | Sem isso qualquer mudança de schema em base existente quebra na mão |
-| 2 | **CI no GitHub Actions** (Biome + pytest + build) | Proteger os 289 testes que já existem |
+| 2 | **CI no GitHub Actions** (Biome + pytest + build) | Proteger os 372 testes que já existem (hoje só o eval de promptfoo tem workflow) |
 | 3 | **Fila para escavação e e-mails** (Redis + worker) | Tirar trabalho lento de dentro da request |
 | 4 | **LangChain / LangGraph** com agentes e ferramentas | Escapar do "chama a API e reza" e virar orquestração com estado |
 | 5 | **Gerar e publicar o site automaticamente** | Fechar o ciclo: lead → proposta → link no ar |
-| 6 | **Sentry + painel de métricas de IA** (custo, latência, taxa de falha de formato) | LLMOps: enxergar o que a IA faz antes de confiar nela |
+| 6 | **Golden set de RAG** (20–30 leads reais anonimizados + Ragas no pytest) | Medir qualidade do retrieval antes de mexer em chunking/embedding |
 | 7 | **LGPD** (esquecimento, retenção, termos) | Obrigatório antes de qualquer coisa parecida com produção |
 
 ---
@@ -150,11 +151,13 @@ Sem chaves de API o sistema sobe mesmo assim: a busca usa só a fonte configurad
 
 Para o RAG em modo híbrido, preencha `EMBEDDING_*` com qualquer API compatível com `POST /embeddings` e chame `POST /api/v1/rag/reindex` uma vez. `EMBEDDING_DIMENSIONS` precisa bater com a coluna `vector(N)` do banco; trocar exige recriar a coluna e reindexar.
 
+O painel **LLMOps** (`/llmops`) funciona sem configuração extra: `LLMOPS_DAILY_BUDGET_USD` liga o teto diário de gasto (429 antes de gastar) e `LLMOPS_STORE_PROMPTS=true` guarda o preview de prompt/resposta (desligado por padrão: é PII). Trace profundo é opcional — `SENTRY_DSN` para exceções e `OTEL_EXPORTER_OTLP_ENDPOINT` + `OTEL_EXPORTER_OTLP_HEADERS` para enviar os spans `llm.<feature>` a um Collector/Langfuse. `LLMOPS_RETENTION_DAYS` (90) purga o histórico no startup.
+
 ### Testes
 
 ```bash
 cd backend
-pytest            # 289 testes, ~45s, sem rede e sem chaves
+pytest            # 372 testes, ~40s, sem rede e sem chaves
 
 # Integração do pgvector: sobe um Postgres descartável (porta 55433, tmpfs)
 docker compose --profile test up -d db_test
@@ -187,10 +190,12 @@ npm run api:sync  # regera src/api/generated.ts a partir do OpenAPI
 | E-mails | **Resend** |
 | Auth | JWT (python-jose) + bcrypt (passlib) + verificação de e-mail |
 | Logs / Erros | structlog (JSON) + `request_id` + RFC 7807 problem+json |
-| Testes | **pytest** (TDD, 289 testes, 6 de integração com pgvector) |
+| LLMOps | tabelas `ai_calls`/`llm_prices`/`external_costs`/`ai_feedback`/`security_events` + tela `/llmops` |
+| Observabilidade | structlog + Sentry e OpenTelemetry/OTLP (Langfuse) **opcionais por env var** |
+| Testes | **pytest** (TDD, 372 testes, 6 de integração com pgvector) |
 | Lint / Format | **Biome** (frontend) |
 
-**Planejado, ainda não usado:** LangChain / LangGraph (agentes), Redis (filas), Alembic (migrações), Sentry (observabilidade).
+**Planejado, ainda não usado:** LangChain / LangGraph (agentes), Redis (filas), Alembic (migrações).
 
 ---
 
@@ -207,12 +212,14 @@ SysLink/
 │       ├── routes/          # só HTTP: validação e chamada de service
 │       ├── services/        # regra de negócio (escavador, cota, copiloto, auth, RAG…)
 │       ├── repositories/    # queries SQLAlchemy — sempre filtradas por user_id
-│       ├── models/          # users, leads, daily_quotas, user_settings, messages, lead_chunks
+│       ├── models/          # users, leads, quotas, settings, messages, lead_chunks,
+│       │                    # ai_calls, llm_prices, external_costs, ai_feedback, security_events
 │       ├── schemas/         # schemas Pydantic de request/response
 │       ├── dependencies/    # autenticação e rate limit
 │       ├── exceptions/      # erros de negócio (quota, rate limit, conflito…)
 │       └── prompts/         # contexto de vendas do copiloto
-│   └── tests/               # 289 testes pytest (6 de integração pgvector)
+│   ├── evals/               # promptfoo.yaml + dataset do copiloto (eval no CI)
+│   └── tests/               # 372 testes pytest (6 de integração pgvector)
 │
 └── frontend/
     └── src/

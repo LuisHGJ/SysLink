@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.exceptions import NotFoundError
 from app.logging_config import get_logger
+from app.repositories.ai_call_repository import AiCallRepository
 from app.repositories.lead_chunk_repository import LeadChunkRepository
 from app.repositories.lead_repository import LeadRepository
 from app.repositories.message_repository import MessageRepository
@@ -89,7 +90,11 @@ class RagService:
     ):
         self.db = db
         self.user_id = user_id
-        self.embedder = embedder or EmbeddingService()
+        # O embedder recebe a telemetria já escopada por usuário: cada
+        # lote de embedding vira uma linha em `ai_calls`.
+        self.embedder = embedder or EmbeddingService(
+            recorder=AiCallRepository(db, user_id)
+        )
         self.lead_repo = lead_repo or LeadRepository(db, user_id)
         self.message_repo = message_repo or MessageRepository(db, user_id)
         self.chunk_repo = chunk_repo or LeadChunkRepository(db, user_id)
