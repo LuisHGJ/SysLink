@@ -10,12 +10,15 @@ O rollback em caso de erro é seguro porque todo repository do projeto
 comita imediatamente — no ponto em que a telemetria grava não existe
 transação pendente de outra regra de negócio.
 """
+from sqlalchemy.orm import Session
+
 from app.logging_config import get_logger
 from app.models.ai_call_model import AiCall
 from app.models.llm_price_model import LlmPrice
 from app.services.llm_pricing import DEFAULT_PRICES, Price, default_price
 
 logger = get_logger(__name__)
+
 
 # Metadado de origem dos preços default (a coluna é só informativa).
 def _default_provider(model: str) -> str:
