@@ -1,4 +1,9 @@
 -- Dados de demonstração para o README (usuário novo, aditivo)
+--
+-- ATENÇÃO: o hash abaixo não tem senha documentada. Para entrar na
+-- aplicação, use `backend/scripts/seed_demo.py` (credenciais conhecidas:
+-- demo@syslink.dev / demo12345). Este arquivo fica como registro do seed
+-- original feito em SQL.
 BEGIN;
 
 INSERT INTO users (email, password_hash, email_verified, created_at)

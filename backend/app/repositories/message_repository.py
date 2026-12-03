@@ -32,6 +32,21 @@ class MessageRepository:
             .all()
         )
 
+    def transcript(self, lead_id: int, limite: int = 30) -> list[Message]:
+        """Últimas mensagens da conversa com um lead, em ordem cronológica.
+
+        O assistente lê o FIM da conversa (é o que interessa para resumir);
+        o teto evita mandar um histórico inteiro para o modelo.
+        """
+        rows = (
+            self._scoped()
+            .filter(Message.lead_id == lead_id)
+            .order_by(Message.id.desc())
+            .limit(limite)
+            .all()
+        )
+        return list(reversed(rows))
+
     def list_all(self) -> list[Message]:
         """Todas as mensagens do usuário (de todos os leads), mais recentes primeiro."""
         return self._scoped().order_by(Message.id.desc()).all()

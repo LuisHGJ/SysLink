@@ -1,6 +1,8 @@
 # Contexto_IA.md — Documentação Técnica do Projeto SysLink
 
 > Arquivo de contexto para IA — atualizar a cada mudança significativa na base do projeto.
+> Atualização 2026-12-03 (v0.7.0 — **assistente conversacional do CRM**: chat em `/assistente` com function calling (7 ferramentas), escrita em dois passos com confirmação, histórico persistido por thread e modelo próprio `:free` na OpenRouter. Ver §3.13)
+>
 > Atualização 2026-12-01 (v0.6.0 — **LLMOps fases 2–4 concluídas**: aba Custos + teto diário (429), `ai_feedback` + aba Qualidade + promptfoo no CI, `security_events` + aba Guardrails, alertas por limiar e observabilidade opcional (Sentry/OpenTelemetry → Langfuse). Ver §13.6 a §13.11)
 >
 > Última atualização: 2026-11-24 (v0.4.0 — Fase 1 do roadmap de IA: RAG sobre a base de leads com **pgvector**. Tabela `lead_chunks` (ficha + blocos de conversa) com embedding, busca **híbrida** (vetorial `<=>` + lexical FTS em português) fundida por **RRF**, endpoints `POST /api/v1/rag/search` e `/rag/reindex`, e o bloco do copiloto montado por retrieval (ficha fixada + casos semelhantes). O índice acompanha a conversa: cada reply sincroniza o lead alvo de forma incremental (só o chunk novo é embedado). Banco: imagem `pgvector/pgvector:pg16`. **283 testes + 6 de integração do pgvector** — ver §3.12)
@@ -401,6 +403,41 @@ RAG_TEST_DATABASE_URL=postgresql+psycopg2://postgres:postgres@127.0.0.1:55433/po
 ```
 
 **Para ativar o modo híbrido em dev/produção:** preencher `EMBEDDING_API_KEY` no `.env`, rebuildar o backend (dependência `pgvector==0.3.6` no `requirements.txt`) e chamar `POST /api/v1/rag/reindex` uma vez — daí em diante a sincronização é incremental.
+
+---
+
+### 3.13 Assistente conversacional (`/assistente`) — v0.7.0
+
+**O que é:** chat que responde perguntas sobre a base do próprio usuário ("quais leads de Link Tree não fecharam?", "resume a conversa do fulano", "como está o funil?") com **function calling** sobre o RAG e o CRM. Orquestração em Python puro (loop em `assistant_service.py`), sem LangGraph.
+
+**Endpoints** (`routes/assistant.py`, auth + rate limit por usuário):
+
+| Método | Rota | Descrição |
+|--------|------|-----------|
+| `POST` | `/api/v1/assistant/chat` | pergunta → loop de ferramentas → resposta + rastro + citações + `thread_id` (+ `acao_pendente` quando há proposta) |
+| `POST` | `/assistant/actions/{id}/confirm` | aplica a proposta (só aqui a escrita acontece) |
+| `POST` | `/assistant/actions/{id}/cancel` | descarta a proposta |
+| `GET` | `/assistant/threads` | conversas do usuário (mais recente primeiro) |
+| `GET` | `/assistant/threads/{id}` | mensagens da conversa (reidrata a tela) |
+| `DELETE` | `/assistant/threads/{id}` | apaga a conversa (LGPD) |
+
+**Ferramentas** (`services/assistant_tools.py`, registry declarativo com schema Pydantic → JSON Schema): `buscar_leads` (produto/status/status_excluir/dificuldade/termo/limite), `obter_lead` (id, nome ou @), `listar_conversas`, `ler_conversa`, `abrir_funil` (contagens + motivos de perda), `buscar_conhecimento` (RAG híbrido) e `propor_alteracao_lead`. Toda saída é truncada (lista ≤20, trecho ≤600 chars) por causa do teto de tokens do provedor. Falha de ferramenta vira `{"erro": ...}` no resultado — o chat nunca cai por causa de uma consulta.
+
+**Loop:** `MAX_RODADAS` (`AI_ASSISTANT_MAX_ROUNDS`, default 4), `max_tokens` 900, timeout 45 s, `temperature` 0.2, histórico de no máximo 12 mensagens (`ASSISTANT_HISTORY_MESSAGES`). Cada turno é uma linha em `ai_calls` com `feature="assistente"` e `prompt_version` do `prompts/assistente.md`.
+
+**Falha não deixa conversa vazia:** a thread só é criada **depois** que a IA responde. 502 sem chave, timeout ou provedor fora do ar não gravam nada e não aparecem na lista de conversas; numa thread existente, o histórico anterior fica intacto.
+
+**Feedback:** cada resposta com `call_id` mostra 👍/👎, reusando `POST /api/v1/llmops/feedback` (com `feature="assistente"`). O voto é reidratado ao reabrir a conversa (`FeedbackRepository.ratings_by_call` → `StoredTurn.rating`).
+
+**Escrita em dois passos:** o modelo chama `propor_alteracao_lead`, que grava uma linha em `assistant_actions` (`antes`/`depois`, `expira_em` = +10 min, status `pendente`). Confirmar aplica via `LeadRepository.patch` e marca `confirmada`; confirmar de novo, proposta expirada ou de outro usuário → 400/404. Allowlist: `status`, `motivo_perda`, `ultimo_contato`. O prompt proíbe dizer "alterei" antes da confirmação.
+
+**Histórico:** `assistant_threads` (título + atividade) e `assistant_messages` (role, content, `ferramentas`/`citacoes` em JSON, `call_id`). Com `thread_id`, o servidor monta o contexto e ignora o histórico do cliente; sem `thread_id`, cria a thread. Retenção `ASSISTANT_RETENTION_DAYS` (90), purga no lifespan.
+
+**Provedor:** a mesma OpenRouter do copiloto (`AI_ASSISTANT_BASE_URL`/`AI_ASSISTANT_MODEL`, padrão `nvidia/nemotron-3.5-lightning:free`, com tool calling e custo 0). `AI_ASSISTANT_API_KEY` vazio cai na `OPENROUTER_API_KEY` (`settings.assistant_api_key`), então uma conta só atende copiloto e assistente. O `provider` gravado em `ai_calls` é derivado da base URL (`openrouter` ou `custom`), para o painel não atribuir custo/erro ao fornecedor errado. O provedor pode treinar nos dados, o que foi aceito explicitamente. O `LLMClient` ganhou `base_url`/`api_key`/`provider` e passou a devolver `tool_calls` (com `raw` dos argumentos) — compatível com o caminho antigo do copiloto e da classificação. Sem chave → 502 com mensagem segura.
+
+**Limites conhecidos:** o `:free` da OpenRouter tem cota de requisições e pode ficar lento nos horários de pico; o truncamento agressivo das saídas das ferramentas (600 chars, 20 itens) continua valendo para caber no contexto do modelo.
+
+**Testes:** `test_assistant.py` (loop, histórico, isolamento, confirmação), `test_assistant_tools.py` (registry, escopo por usuário, limites) e `test_llm_client.py` (tool calls + regressão do caminho antigo) — 33 testes, sem rede.
 
 ---
 

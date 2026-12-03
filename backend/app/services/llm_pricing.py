@@ -30,6 +30,7 @@ DEFAULT_PRICES: dict[str, Price] = {
     "nvidia/nemotron-3.5-embed-1b:free": Price(0.0, 0.0),
     "text-embedding-3-small": Price(0.02, 0.0),
     "openai/text-embedding-3-small": Price(0.02, 0.0),
+    # Assistente conversacional: usa o mesmo `:free` acima (custo 0).
     "openai/gpt-4o-mini": Price(0.15, 0.60),
     "anthropic/claude-3.5-haiku": Price(0.80, 4.00),
 }

@@ -1,0 +1,47 @@
+.trace {
+  border: 1px dashed var(--color-border);
+  border-radius: var(--border-radius-md);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  background: var(--color-bg-tertiary);
+}
+
+.summary {
+  cursor: pointer;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+  user-select: none;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: var(--spacing-xs);
+  list-style: none;
+}
+
+.item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--spacing-sm);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+}
+
+.failed {
+  color: var(--color-warning);
+}
+
+.name {
+  font-weight: var(--font-weight-medium);
+}
+
+.result {
+  flex: 1;
+  color: var(--color-text-tertiary);
+}
+
+.time {
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}

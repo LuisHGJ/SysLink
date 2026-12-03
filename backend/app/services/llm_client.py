@@ -19,6 +19,7 @@ O client HTTP compartilhado (`get_http_client`) continua em
 `excavator_service` e é importado de forma preguiçosa: importar no topo
 criaria ciclo (excavator_service importa este módulo).
 """
+import json
 import time
 from dataclasses import dataclass
 from decimal import Decimal
@@ -71,6 +72,11 @@ class LLMResult:
     """Resultado de uma chamada: conteúdo, medição e id da linha gravada."""
 
     content: str = ""
+    # Chamadas de ferramenta devolvidas pelo modelo (formato OpenAI).
+    # `arguments` é o dict já parseado; `raw` preserva o JSON original, que
+    # é o que precisa voltar no histórico da conversa.
+    tool_calls: list[dict] | None = None
+    finish_reason: str | None = None
     vectors: list[list[float]] | None = None
     tokens_in: int = 0
     tokens_out: int = 0
@@ -87,6 +93,52 @@ def request_id() -> str | None:
         return structlog.contextvars.get_contextvars().get("request_id")
     except Exception:  # pragma: no cover — contextvars sempre disponível
         return None
+
+
+def provider_for(base_url: str | None) -> str:
+    """Provedor gravado em `ai_calls`, derivado da base URL.
+
+    `provider` é o que agrupa custo e erro por fornecedor no painel: chamar
+    toda base URL customizada de "openrouter" mentiria na telemetria.
+    """
+    alvo = (base_url or OPENROUTER_BASE).lower()
+    return "openrouter" if "openrouter.ai" in alvo else "custom"
+
+
+def _parse_tool_calls(message: dict) -> list[dict] | None:
+    """Normaliza `message.tool_calls` sem deixar argumento inválido virar 500.
+
+    O modelo pode devolver `arguments` como JSON quebrado. Nesse caso o
+    dict fica vazio e o serviço devolve o erro AO MODELO (para ele corrigir
+    a chamada), em vez de derrubar a request.
+    """
+    brutos = message.get("tool_calls") or []
+    if not isinstance(brutos, list) or not brutos:
+        return None
+    chamadas: list[dict] = []
+    for item in brutos:
+        if not isinstance(item, dict):
+            continue
+        funcao = item.get("function") or {}
+        nome = funcao.get("name")
+        if not nome:
+            continue
+        raw = funcao.get("arguments") or "{}"
+        try:
+            argumentos = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except (ValueError, TypeError):
+            argumentos = {}
+        if not isinstance(argumentos, dict):
+            argumentos = {}
+        chamadas.append(
+            {
+                "id": item.get("id") or f"call_{len(chamadas)}",
+                "name": nome,
+                "arguments": argumentos,
+                "raw": raw if isinstance(raw, str) else json.dumps(raw),
+            }
+        )
+    return chamadas or None
 
 
 def _preview(text: str | None) -> str | None:
@@ -213,12 +265,27 @@ class LLMClient:
         prompt_version: str | None = None,
         lead_id: int | None = None,
         batch_id: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        provider: str | None = None,
     ) -> LLMResult:
-        """Chamada de chat/completions na OpenRouter, medida e registrada."""
+        """Chamada de chat/completions, medida e registrada.
+
+        Por padrão fala com a OpenRouter (copiloto e classificação). O
+        assistente passa `base_url`/`api_key`/`provider` de outro provedor
+        OpenAI-compatible (OpenRouter) sem duplicar cliente, medição nem custo.
+        """
         model = model or settings.ai_chat_model
+        chave = api_key if api_key is not None else settings.openrouter_api_key
+        base_url = base_url or OPENROUTER_BASE
+        provider = provider or provider_for(base_url)
+        nome_da_chave = (
+            "OPENROUTER_API_KEY" if provider == "openrouter" else "AI_ASSISTANT_API_KEY"
+        )
+        url = f"{base_url.rstrip('/')}/chat/completions"
         base = {
             "feature": feature,
-            "provider": "openrouter",
+            "provider": provider,
             "model": model,
             "prompt_version": prompt_version,
             "lead_id": lead_id,
@@ -227,13 +294,11 @@ class LLMClient:
 
         self._budget_guard(**base)
 
-        if not settings.openrouter_api_key:
+        if not chave:
             self._record(
                 **base, status="error", error_code="missing_api_key", latency_ms=0
             )
-            raise LLMError(
-                "no_key", "OPENROUTER_API_KEY não configurada no .env"
-            )
+            raise LLMError("no_key", f"{nome_da_chave} não configurada no .env")
 
         payload = {
             "model": model,
@@ -247,9 +312,9 @@ class LLMClient:
         start = time.perf_counter()
         try:
             res = await self._http().post(
-                f"{OPENROUTER_BASE}/chat/completions",
+                url,
                 headers={
-                    "Authorization": f"Bearer {settings.openrouter_api_key}",
+                    "Authorization": f"Bearer {chave}",
                     "Content-Type": "application/json",
                 },
                 json=payload,
@@ -303,8 +368,12 @@ class LLMClient:
 
         try:
             payload_json = res.json()
-            content = payload_json["choices"][0]["message"]["content"] or ""
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            escolha = payload_json["choices"][0]
+            mensagem = escolha["message"]
+            content = mensagem.get("content") or ""
+            tool_calls = _parse_tool_calls(mensagem)
+            finish_reason = escolha.get("finish_reason")
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             self._record(
                 **base,
                 status="error",
@@ -344,6 +413,8 @@ class LLMClient:
         )
         return LLMResult(
             content=content,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             latency_ms=latency,

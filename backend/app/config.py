@@ -72,6 +72,19 @@ class Settings(BaseSettings):
     ai_model: str = "nvidia/nemotron-3.5-lightning:free"
     ai_chat_model: str = "nvidia/nemotron-3.5-lightning:free"
 
+    # ── Assistente conversacional (tool use) ────────────────────
+    # Mesmo provedor do copiloto (OpenRouter, OpenAI-compatible), com modelo
+    # próprio: o assistente precisa de tool calling. O padrão é um `:free`
+    # (custo 0); o provedor pode treinar nos dados, o que é aceito aqui.
+    ai_assistant_base_url: str = "https://openrouter.ai/api/v1"
+    # Vazio = usa `OPENROUTER_API_KEY` (mesma conta do copiloto).
+    ai_assistant_api_key: str = ""
+    ai_assistant_model: str = "nvidia/nemotron-3.5-lightning:free"
+    # Teto de idas e voltas com o modelo (uma pergunta típica resolve em 1–2).
+    ai_assistant_max_rounds: int = 4
+    # Retenção das conversas do assistente (LGPD): 0 desativa a purga.
+    assistant_retention_days: int = 90
+
     # ── Embeddings (RAG sobre a base de leads) ───────────────────
     # Qualquer API compatível com POST /embeddings do OpenAI. Sem chave,
     # o RAG continua funcionando só com a busca lexical.
@@ -81,6 +94,8 @@ class Settings(BaseSettings):
     # Precisa bater com a coluna vector(N). Trocar exige reindexar a base.
     embedding_dimensions: int = 1536
     embedding_timeout_seconds: int = 20
+    # Quantas mensagens do histórico entram no prompt do assistente.
+    assistant_history_messages: int = 12
 
     # ── Apify (scraping Instagram) ───────────────────────────────
     apify_api_token: str = ""
@@ -110,6 +125,15 @@ class Settings(BaseSettings):
     # True só atrás de proxy confiável (X-Forwarded-For). Sem proxy,
     # manter False: sem isso qualquer cliente forjaria o IP.
     trust_proxy_headers: bool = False
+
+    @property
+    def assistant_api_key(self) -> str:
+        """Chave do assistente: a própria, se definida; senão a da OpenRouter.
+
+        Uma conta só atende copiloto e assistente: exigir uma segunda chave
+        para a mesma API não protege nada.
+        """
+        return self.ai_assistant_api_key or self.openrouter_api_key
 
     @property
     def database_url(self) -> str:

@@ -63,6 +63,15 @@ services:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       AI_MODEL: ${AI_MODEL}
       AI_CHAT_MODEL: ${AI_CHAT_MODEL}
+      # Assistente: OpenAI-compatible (padrão = OpenRouter do copiloto).
+      # `AI_ASSISTANT_API_KEY` vazio cai na `OPENROUTER_API_KEY`; sem
+      # nenhuma das duas a rota responde 502 e nada é gravado.
+      AI_ASSISTANT_BASE_URL: ${AI_ASSISTANT_BASE_URL:-https://openrouter.ai/api/v1}
+      AI_ASSISTANT_API_KEY: ${AI_ASSISTANT_API_KEY:-}
+      AI_ASSISTANT_MODEL: ${AI_ASSISTANT_MODEL:-nvidia/nemotron-3.5-lightning:free}
+      AI_ASSISTANT_MAX_ROUNDS: ${AI_ASSISTANT_MAX_ROUNDS:-4}
+      ASSISTANT_HISTORY_MESSAGES: ${ASSISTANT_HISTORY_MESSAGES:-12}
+      ASSISTANT_RETENTION_DAYS: ${ASSISTANT_RETENTION_DAYS:-90}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-https://api.openai.com/v1}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}

@@ -79,6 +79,15 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **Indexação incremental** — a cada reply do copiloto, o lead alvo é sincronizado de forma incremental (só o chunk de conversa que cresceu é re-embeddado). A base inteira é indexada uma vez via `POST /rag/reindex`; daí em diante o índice acompanha sozinho. Fallback determinístico: sem chave de embedding, a busca degrada para modo lexical sem quebrar.
 - [x] **Contexto por retrieval** — o bloco do prompt do copiloto é montado por busca: a ficha do lead alvo vem fixada (chunk `ficha` buscado pelo `lead_id`) e entram os **3 casos semelhantes** de outros leads (objeção já tratada, conversa parecida), que dão à IA exemplos reais da base sem vazamento de dados.
 
+### Assistente conversacional (tool use)
+
+- [x] **Chat `/assistente`** — pergunta em linguagem natural sobre a própria base ("quais leads de Link Tree não fecharam?", "resume a conversa do Fulano", "como está o funil?"). O backend roda um **loop de function calling** em Python puro (sem LangGraph) sobre **sete ferramentas**: `buscar_leads`, `obter_lead`, `listar_conversas`, `ler_conversa`, `abrir_funil`, `buscar_conhecimento` (RAG híbrido) e `propor_alteracao_lead`. Toda ferramenta é escopada por `user_id`.
+- [x] **Escrita com confirmação** — o modelo nunca altera nada: ele cria uma **proposta** (`assistant_actions`, com `antes`/`depois`, validade de 10 minutos e uso único) e a UI mostra um cartão `Confirmar`/`Descartar`. Só `status`, `motivo_perda` e `ultimo_contato` são alteráveis.
+- [x] **Histórico persistido** — conversas em `assistant_threads` + `assistant_messages` (o servidor monta o contexto; a tela só manda a pergunta nova), com retenção de 90 dias.
+- [x] **Transparência** — cada resposta lista as ferramentas consultadas, o tempo de cada uma e chips clicáveis para os leads citados; cada turno aparece no `/llmops` com `feature="assistente"`.
+- [x] **Feedback por resposta** — 👍/👎 em cada resposta com `call_id`, reusando `POST /llmops/feedback`; o voto é reidratado ao reabrir a conversa e aparece na aba Qualidade do painel.
+- [x] **Modelo próprio e gratuito** — `AI_ASSISTANT_*` apontam para a mesma OpenRouter do copiloto (por padrão `nvidia/nemotron-3.5-lightning:free`, que suporta tool calling); sem `AI_ASSISTANT_API_KEY`, a chave usada é a `OPENROUTER_API_KEY`.
+
 ### Engenharia
 
 - [x] **Arquitetura em camadas** — `routes → services → repositories`, sem SQL nem regra de negócio na camada HTTP.
@@ -86,7 +95,7 @@ A ideia de longo prazo é transformar isso num sistema onde **agentes de IA** fa
 - [x] **Erros padronizados RFC 7807** (`application/problem+json`) em **todos** os endpoints, com `request_id` no corpo para correlacionar com o log. Stack trace nunca vai para o cliente.
 - [x] **Logging estruturado** — `structlog` em JSON, `RequestIDMiddleware` propagando `x-request-id`, redação de PII (senha, token, e-mail → `[REDACTED_*]`).
 - [x] **Validação rígida** — schema Pydantic em todo endpoint (`extra="forbid"`), normalização de enums que vêm da IA, parser de JSON tolerante a retries e fallback de prosa.
-- [x] **TDD** — **372 testes** no backend (pytest: 366 na suíte padrão + 6 de integração do pgvector), cobrindo auth, rate limit, cota, escavador, settings, mensagens, guardrails, RAG e LLMOps. Os testes não dependem de rede nem de chave de API (exceto os de integração do pgvector, que usam um banco descartável).
+- [x] **TDD** — **415 testes** no backend, cobrindo auth, rate limit, cota, escavador, settings, mensagens, guardrails, RAG, LLMOps e assistente. Os testes não dependem de rede nem de chave de API; os 6 de integração do pgvector rodam à parte, contra um banco descartável.
 - [x] **Tipos gerados do OpenAPI** no frontend (`openapi-typescript`), lint/format com Biome.
 - [x] **Docker Compose** com três serviços (`db`, `backend`, `frontend`), healthcheck no Postgres e volumes de dev com hot reload.
 - [x] **Isolamento por usuário em toda query** — lead ou conversa de outro usuário devolve 404, sem vazar existência.
@@ -157,7 +166,7 @@ O painel **LLMOps** (`/llmops`) funciona sem configuração extra: `LLMOPS_DAILY
 
 ```bash
 cd backend
-pytest            # 372 testes, ~40s, sem rede e sem chaves
+pytest            # 415 testes, ~40s, sem rede e sem chaves
 
 # Integração do pgvector: sobe um Postgres descartável (porta 55433, tmpfs)
 docker compose --profile test up -d db_test
@@ -192,7 +201,7 @@ npm run api:sync  # regera src/api/generated.ts a partir do OpenAPI
 | Logs / Erros | structlog (JSON) + `request_id` + RFC 7807 problem+json |
 | LLMOps | tabelas `ai_calls`/`llm_prices`/`external_costs`/`ai_feedback`/`security_events` + tela `/llmops` |
 | Observabilidade | structlog + Sentry e OpenTelemetry/OTLP (Langfuse) **opcionais por env var** |
-| Testes | **pytest** (TDD, 372 testes, 6 de integração com pgvector) |
+| Testes | **pytest** (TDD, 415 testes + 6 de integração com pgvector) |
 | Lint / Format | **Biome** (frontend) |
 
 **Planejado, ainda não usado:** LangChain / LangGraph (agentes), Redis (filas), Alembic (migrações).

@@ -130,6 +130,32 @@ def _purge_old_ai_calls() -> None:
         sessao.close()
 
 
+def _purge_old_assistant_threads() -> None:
+    """Retenção das conversas do assistente (LGPD).
+
+    Conversa com o assistente pode conter recorte de lead e de conversa;
+    guardar para sempre não é necessário para a feature funcionar. Roda no
+    startup e nunca derruba a API.
+    """
+    if settings.assistant_retention_days <= 0:
+        return
+    from datetime import UTC, datetime, timedelta
+    from sqlalchemy.orm import sessionmaker
+
+    from app.repositories.assistant_repository import AssistantRepository
+
+    limite = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+        days=settings.assistant_retention_days
+    )
+    sessao = sessionmaker(bind=engine)()
+    try:
+        apagadas = AssistantRepository(sessao).purge_before(limite)
+        if apagadas:
+            logger.info("assistant_threads_purged", apagadas=apagadas)
+    finally:
+        sessao.close()
+
+
 def _ensure_rag_indexes() -> None:
     """Índices do RAG: HNSW (cosseno) + GIN de full-text em português.
 
@@ -168,6 +194,7 @@ async def lifespan(app: FastAPI):
         _ensure_rag_indexes()
         _seed_llm_prices()
         _purge_old_ai_calls()
+        _purge_old_assistant_threads()
     except Exception as exc:
         # Em testes o banco é SQLite override; em produção a causa fica no
         # log (engolir em silêncio esconderia o banco fora do ar).
@@ -227,6 +254,7 @@ from app.routes.settings import router as settings_router  # noqa: E402
 from app.routes.messages import router as messages_router  # noqa: E402
 from app.routes.rag import router as rag_router  # noqa: E402
 from app.routes.llmops import router as llmops_router  # noqa: E402
+from app.routes.assistant import router as assistant_router  # noqa: E402
 
 app.include_router(auth_router)
 app.include_router(leads_router)
@@ -235,3 +263,4 @@ app.include_router(settings_router)
 app.include_router(messages_router)
 app.include_router(rag_router)
 app.include_router(llmops_router)
+app.include_router(assistant_router)

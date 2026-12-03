@@ -45,6 +45,12 @@ img {
 button {
   font-family: inherit;
   cursor: pointer;
+  /* O navegador pinta todo <button> com fundo e borda claros: no tema escuro
+     isso vira caixa branca (× de apagar conversa, fechar aviso). Cada
+     componente define cor de fundo/borda quando quer alguma. */
+  background: none;
+  border: none;
+  color: inherit;
 }
 
 input,
